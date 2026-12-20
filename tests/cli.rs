@@ -271,6 +271,53 @@ fn rule_lines(findings: &[(String, u64, String)], rule: &str) -> Vec<u64> {
 }
 
 #[test]
+fn space_before_the_selector_list_does_not_widen_a_suppression() {
+    let repo = temp_repo(&[(
+        "a.py",
+        "eval(x)  # tree-police: ignore [forbidden_print]\nprint(x)  # tree-police: ignore [forbidden_print]\n",
+    )]);
+    let findings = findings_in(&repo, &[]);
+    assert_eq!(rule_lines(&findings, "eval_exec_usage"), vec![1]);
+    assert_eq!(rule_lines(&findings, "forbidden_print"), Vec::<u64>::new());
+}
+
+#[test]
+fn ordinary_python_passes_the_default_hook() {
+    // Correct code that the framework rules (now in examples/) and an
+    // error-level too_many_posargs used to block under `--fail-on error`.
+    let repo = temp_repo(&[(
+        "app.py",
+        r#"import os
+from datetime import datetime
+
+@app.route("/health")
+def health():
+    return "ok"
+
+p = os.path.join(a, b, c, d)
+t = datetime(2024, 1, 2, 3)
+
+try:
+    int(x)
+except ValueError:
+    pass
+
+@staticmethod
+def resample(series):
+    return series.temporal_mean()
+
+shape.HashCode(100)
+"#,
+    )]);
+    let findings = findings_in(&repo, &[]);
+    assert!(
+        findings.iter().all(|(_, _, severity)| severity != "error"),
+        "{findings:?}"
+    );
+    assert_eq!(rule_lines(&findings, "bare_except"), Vec::<u64>::new());
+}
+
+#[test]
 fn inline_suppressions_cover_only_their_line_and_selectors() {
     let repo = temp_repo(&[(
         "a.py",
@@ -444,6 +491,46 @@ fn config_globs_see_through_dot_dot_in_scanned_paths() {
 }
 
 #[test]
+fn dot_dot_in_the_rules_dir_config_or_baseline_path_keeps_the_repo_root() {
+    let repo = temp_repo(&[
+        (".tree-police/config.toml", "exclude = [\"vendor/\"]\n"),
+        // An explicit --config's globs are relative to its own directory.
+        ("tp.toml", "exclude = [\"vendor/\"]\n"),
+        ("vendor/v.py", "print(1)\n"),
+        ("sub/a.py", "print(2)\n"),
+    ]);
+    let sub = repo.path().join("sub");
+    // The config's `exclude` still applies when the config is reached via `..`.
+    for args in [
+        ["--rules-dir", "../.tree-police"],
+        ["--config", "../tp.toml"],
+    ] {
+        tree_police()
+            .current_dir(&sub)
+            .args(args)
+            .args(["--format", "compact", "--fail-on", "none", ".."])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("(scanned 1)"))
+            .stdout(predicate::str::contains("vendor").not());
+    }
+    // A baseline written from the subdirectory keys files by repo-relative
+    // path, so a run from the root matches it.
+    tree_police()
+        .current_dir(&sub)
+        .args(["--rules-dir", "../.tree-police", "--update-baseline", ".."])
+        .assert()
+        .success();
+    let baseline = std::fs::read_to_string(repo.path().join(".tree-police/baseline.json")).unwrap();
+    assert!(baseline.contains("\"file\": \"sub/a.py\""), "{baseline}");
+    tree_police()
+        .current_dir(repo.path())
+        .arg(".")
+        .assert()
+        .success();
+}
+
+#[test]
 fn config_with_unknown_rule_is_an_internal_error() {
     let repo = temp_repo(&[
         (
@@ -591,6 +678,15 @@ fn example_config_is_valid() {
         ])
         .assert()
         .success();
+}
+
+#[test]
+fn example_rules_pass_their_fixtures() {
+    tree_police()
+        .args(["--test", "--rules-dir", "examples/tree-police"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(", 0 failure(s)."));
 }
 
 // --- Output formats, baseline, fixture tests --------------------------------
@@ -1089,6 +1185,26 @@ fn running_from_a_subdirectory_warns_about_the_repo_rules_dir() {
         .assert()
         .success()
         .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn git_history_skips_the_rules_dir_fixtures() {
+    let repo = temp_repo(&[
+        (
+            ".tree-police/tests/f.py",
+            "print(1)\n# <- @forbidden_print\n",
+        ),
+        ("a.py", "x = 1\n"),
+    ]);
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "one"]);
+    tree_police()
+        .current_dir(repo.path())
+        .args(["--git-history", "--format", "compact"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("f.py").not());
 }
 
 #[test]

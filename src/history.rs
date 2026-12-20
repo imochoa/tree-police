@@ -27,7 +27,7 @@ use tree_sitter::{Parser, Query};
 use crate::config::{Catalog, Config};
 use crate::registry::{self, LangSpec};
 use crate::rules::Ruleset;
-use crate::scan::{self, Finding, Match, ScanStats};
+use crate::scan::{self, Finding, Match, ScanOptions, ScanStats};
 use crate::severity::Severity;
 
 /// A commit that introduced at least one blob.
@@ -66,8 +66,7 @@ pub struct Blob {
 
 impl Blob {
     fn language(&self) -> Option<&'static LangSpec> {
-        let ext = self.path.extension()?.to_str()?;
-        registry::for_extension(ext)
+        registry::for_path(&self.path)
     }
 }
 
@@ -301,18 +300,19 @@ impl History {
     }
 
     /// History counterpart of [`scan::scan`]: the ruleset over every blob of
-    /// a language it has rules for.
+    /// a language it has rules for, outside `opts.skip_dirs`.
     pub fn scan(
         &self,
         ruleset: &Ruleset,
         config: &Config,
+        opts: &ScanOptions,
     ) -> Result<(Vec<Hit<Finding>>, ScanStats)> {
         let catalog = Catalog::from_ruleset(ruleset);
         let selected: Vec<(usize, &'static LangSpec)> = self
             .blobs
             .iter()
             .enumerate()
-            .filter(|(_, b)| !config.excludes(&b.path))
+            .filter(|(_, b)| !config.excludes(&b.path) && !opts.skips(&b.path))
             .filter_map(|(i, b)| Some((i, b.language()?)))
             .filter(|(_, spec)| ruleset.language(spec.name).is_some())
             .collect();

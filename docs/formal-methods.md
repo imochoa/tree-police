@@ -146,28 +146,32 @@ from where the previous one stopped.
 
 So far the model follows the code. Now let it lead.
 
-Building the model turned up this behaviour (pinned in both test suites):
+Building the model turned up this behaviour:
 
 ```python
 print(x)  # tree-police: ignore [forbidden_print]   <- note the space
 ```
 
-Because of the space, `[forbidden_print]` is not read as a selector list. The
-comment becomes a bare `ignore` and suppresses **every** rule on that line.
-`src/suppress.rs` already promises that "an unknown selector never widens to
-'every rule'", and this is the same kind of silent widening.
+Because of the space, `[forbidden_print]` was not read as a selector list.
+The comment became a bare `ignore` and suppressed **every** rule on that
+line. `src/suppress.rs` already promised that "an unknown selector never
+widens to 'every rule'", and this was the same kind of silent widening.
 
-**Exercise:**
+It was fixed spec-first, the way this phase is meant to work:
 
-1. Decide the intended behaviour: accept the space, or warn and drop the
-   directive.
-2. Write it as a Lean theorem **before** changing any code, e.g. "if the text
-   after the directive word is whitespace followed by `[`, the result is
-   never `selectors := none`".
-3. Change the Lean model until the theorem is provable, then change the Rust.
-   `just lean-oracle` tells you when the two agree again. Update the pinned
-   tests (`space_before_selector_list_widens_to_every_rule` in
-   `tests/props.rs`, and the `example` in `Suppress.lean`).
+1. Decide the intended behaviour: accept the space.
+2. Write it as a Lean theorem **before** changing any code:
+   `trimStart_ws_bracket` / `parseSelectors_ws_bracket` in `Suppress.lean`
+   say whitespace before `[` never changes how the list is parsed.
+3. Change the Lean model until the theorem holds (`parseDirective` now
+   trims before `parseSelectors`), then change the Rust the same way
+   (`rest.trim_start()` in `parse_directive`). `just lean-oracle` confirms the
+   two agree again; `space_before_selector_list_keeps_the_list` in
+   `tests/props.rs` and the `example` in `Suppress.lean` pin the result.
+
+**Exercise:** do the same for a behaviour of your choice, e.g. make
+`tree-police: ignore[]` (an empty list, which today suppresses nothing,
+silently) a warning. Theorem first, then the model, then the Rust.
 
 This is spec-first development in miniature, and a good task to hand to an
 LLM: the theorem defines "done", the kernel checks the proof, and the
@@ -228,8 +232,8 @@ lessons map directly onto this repo.
 
 4. **Specs catch logic bugs, not just crashes.** One of their finds was an
    access restriction that silently wasn't enforced, with no crash to flag
-   it. `ignore [x]` widening to every rule is the same kind of bug: no fuzzer
-   reports it, because nothing panics. Only a statement of intent does.
+   it. `ignore [x]` widening to every rule was the same kind of bug: no fuzzer
+   reported it, because nothing panics. Only a statement of intent did.
 
 5. **Write down what you trust.** A proof is only as good as its trusted
    base. They list the proof checker, the CPU and OS semantics, the compiler

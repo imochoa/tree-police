@@ -7,7 +7,7 @@ them, so their license terms travel with it.
 
 ## Overview
 
-- MIT License (171 crate(s))
+- MIT License (169 crate(s))
 - Apache License 2.0 (5 crate(s))
 - BSD 2-Clause "Simplified" License (1 crate(s))
 - Unicode License v3 (1 crate(s))
@@ -1913,8 +1913,6 @@ Used by:
 - [serde_json 1.0.151](https://github.com/serde-rs/json)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.4](https://github.com/dtolnay/syn)
-- [thiserror-impl 2.0.20](https://github.com/dtolnay/thiserror)
-- [thiserror 2.0.20](https://github.com/dtolnay/thiserror)
 - [unicode-ident 1.0.24](https://github.com/dtolnay/unicode-ident)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
 

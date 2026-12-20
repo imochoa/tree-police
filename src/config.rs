@@ -208,7 +208,7 @@ impl Config {
         if !path.is_file() {
             return Ok(Config::default());
         }
-        let rules_dir = std::path::absolute(rules_dir)?;
+        let rules_dir = absolute_normalized(rules_dir)?;
         let root = rules_dir.parent().unwrap_or(&rules_dir).to_path_buf();
         Self::load(&path, root, catalog)
     }
@@ -216,7 +216,7 @@ impl Config {
     /// Load an explicit config file (root = its directory). Missing is an
     /// error: it was asked for by name.
     pub fn load_explicit(path: &Path, catalog: &Catalog) -> Result<Self> {
-        let abs = std::path::absolute(path)?;
+        let abs = absolute_normalized(path)?;
         let root = abs.parent().unwrap_or(&abs).to_path_buf();
         Self::load(path, root, catalog)
     }
@@ -344,7 +344,9 @@ impl ExcludeDirs {
 
 /// `path` made absolute with `.` and `..` resolved lexically, without
 /// touching the filesystem, so `src/../vendor/a.py` matches `vendor/**`.
-pub(crate) fn absolute_normalized(path: &Path) -> std::io::Result<PathBuf> {
+/// Use it for both sides of a comparison: a root built with plain
+/// `std::path::absolute` keeps its `..` and never prefixes a normalized path.
+pub fn absolute_normalized(path: &Path) -> std::io::Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
@@ -437,11 +439,11 @@ mod tests {
         let c = config(
             r#"
             [[scope]]
-            rules = ["category:temporal"]
+            rules = ["category:security"]
             paths = ["src/workflows"]
             "#,
         );
-        let f = || finding("x", "unhandled_await_in_workflow", Some("temporal"));
+        let f = || finding("x", "eval_exec_usage", Some("security"));
         assert!(surviving(&c, "/repo/src/workflows/a.py", f()).is_some());
         assert!(surviving(&c, "/repo/src/other/a.py", f()).is_none());
         assert!(surviving(&c, "/elsewhere/a.py", f()).is_none());

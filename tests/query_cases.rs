@@ -89,11 +89,6 @@ fn python_security_patterns() {
 }
 
 #[test]
-fn python_temporal_patterns() {
-    run_query_cases("python", "rules", "temporal-patterns", "py");
-}
-
-#[test]
 fn python_web_patterns() {
     run_query_cases("python", "rules", "web-patterns", "py");
 }

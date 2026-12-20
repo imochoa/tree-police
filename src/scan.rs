@@ -12,7 +12,7 @@ use regex::bytes::Regex;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, Query, QueryCursor};
 
-use crate::config::{Catalog, Config, ExcludeDirs};
+use crate::config::{absolute_normalized, Catalog, Config, ExcludeDirs};
 use crate::registry::{self, LangSpec};
 use crate::rules::Ruleset;
 use crate::severity::Severity;
@@ -82,30 +82,20 @@ pub struct ScanOptions {
     pub hidden: bool,
     /// Directories never scanned, even when files inside them are passed
     /// explicitly (the rules dir's `tests/` fixtures, which violate rules on
-    /// purpose).
+    /// purpose). Absolute, normalized with [`absolute_normalized`].
     pub skip_dirs: Vec<PathBuf>,
 }
 
-impl Default for ScanOptions {
-    fn default() -> Self {
-        Self {
-            respect_gitignore: true,
-            hidden: false,
-            skip_dirs: Vec::new(),
-        }
+impl ScanOptions {
+    /// Whether `path` is under one of `skip_dirs`.
+    pub fn skips(&self, path: &Path) -> bool {
+        under_any(&self.skip_dirs, path)
     }
 }
 
-impl ScanOptions {
-    fn skips(&self, path: &Path) -> bool {
-        if self.skip_dirs.is_empty() {
-            return false;
-        }
-        let Ok(abs) = std::path::absolute(path) else {
-            return false;
-        };
-        self.skip_dirs.iter().any(|dir| abs.starts_with(dir))
-    }
+fn under_any(dirs: &[PathBuf], path: &Path) -> bool {
+    !dirs.is_empty()
+        && absolute_normalized(path).is_ok_and(|abs| dirs.iter().any(|dir| abs.starts_with(dir)))
 }
 
 /// Scan `paths` and return findings (sorted by file, line, column) plus stats.
@@ -122,8 +112,12 @@ pub fn scan(
         return Ok((Vec::new(), ScanStats::default()));
     }
 
-    let (mut files, mut errors) = collect_files(paths, ruleset, opts, config.exclude_dirs());
-    files.retain(|path| !config.excludes(path) && !opts.skips(path));
+    let (mut files, mut errors) = walk_files(paths, opts, config.exclude_dirs());
+    files.retain(|path| {
+        registry::for_path(path).is_some_and(|spec| ruleset.language(spec.name).is_some())
+            && !config.excludes(path)
+            && !opts.skips(path)
+    });
     let catalog = Catalog::from_ruleset(ruleset);
 
     let per_file: Vec<std::io::Result<(Vec<Finding>, usize)>> = files
@@ -170,17 +164,12 @@ pub fn scan(
     Ok((findings, stats))
 }
 
-/// Shared `ignore`-crate walker setup for `collect_files` and its ad-hoc
-/// counterparts below -- same gitignore/hidden-file handling either way,
-/// they only differ in how they decide whether a given file counts.
-fn build_walker(paths: &[PathBuf], opts: &ScanOptions) -> WalkBuilder {
-    walker(paths, opts, None)
-}
-
-/// [`build_walker`] that also never descends into directories the config's
-/// `exclude` globs or `opts.skip_dirs` cover, so nothing under them is even
-/// read (an unreadable excluded directory is not a walk error). The
-/// per-file `retain` in [`scan`] still applies to explicitly passed paths.
+/// The `ignore`-crate walker over `paths`, with the gitignore/hidden-file
+/// settings. It never descends into Terraform's `.terraform` cache,
+/// `opts.skip_dirs`, or directories the config's `exclude` globs cover (see
+/// [`ExcludeDirs`]), so nothing under them is even read: an unreadable
+/// excluded directory is not a walk error. The per-file `retain` in [`scan`]
+/// still applies to explicitly passed paths.
 fn walker(paths: &[PathBuf], opts: &ScanOptions, exclude: Option<ExcludeDirs>) -> WalkBuilder {
     let skip_dirs = opts.skip_dirs.clone();
     let mut builder = WalkBuilder::new(&paths[0]);
@@ -194,38 +183,31 @@ fn walker(paths: &[PathBuf], opts: &ScanOptions, exclude: Option<ExcludeDirs>) -
         .git_exclude(opts.respect_gitignore)
         .ignore(opts.respect_gitignore)
         .parents(opts.respect_gitignore)
-        // Never descend into the archived grammar clones or Terraform state.
         .filter_entry(move |entry| {
-            let name = entry.file_name().to_string_lossy();
-            if name == "grammars-old" || name == ".terraform" {
+            if entry.file_name() == ".terraform" {
                 return false;
             }
             if !entry.file_type().is_some_and(|t| t.is_dir()) {
                 return true;
             }
             let path = entry.path();
-            let skipped = !skip_dirs.is_empty()
-                && std::path::absolute(path)
-                    .is_ok_and(|abs| skip_dirs.iter().any(|dir| abs.starts_with(dir)));
-            !skipped && !exclude.as_ref().is_some_and(|ex| ex.covers_dir(path))
+            !under_any(&skip_dirs, path) && !exclude.as_ref().is_some_and(|ex| ex.covers_dir(path))
         });
     builder
 }
 
-/// Files to scan under `paths`, plus a message for every walk error (an
+/// Every file under `paths`, plus a message for every walk error (an
 /// unreadable directory, a path that vanished mid-walk). A broken ignore
 /// file (a bad glob in a `.gitignore`) is only a warning: it doesn't make
 /// the scan incomplete, and failing on it would fail every run.
-fn collect_files(
+fn walk_files(
     paths: &[PathBuf],
-    ruleset: &Ruleset,
     opts: &ScanOptions,
     exclude: Option<ExcludeDirs>,
 ) -> (Vec<PathBuf>, Vec<String>) {
-    let builder = walker(paths, opts, exclude);
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    for result in builder.build() {
+    for result in walker(paths, opts, exclude).build() {
         let entry = match result {
             Ok(entry) => entry,
             Err(err) if is_ignore_file_error(&err) => {
@@ -240,20 +222,21 @@ fn collect_files(
         if let Some(err) = entry.error() {
             tracing::warn!("ignore file: {err}");
         }
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if let Some(spec) = registry::for_extension(ext) {
-            if ruleset.language(spec.name).is_some() {
-                files.push(path.to_path_buf());
-            }
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            files.push(entry.into_path());
         }
     }
     (files, errors)
+}
+
+/// [`walk_files`] for the searches (`--query`, `--grep`), which only warn
+/// about walk errors: they are not a lint gate.
+fn walk_files_lenient(paths: &[PathBuf], opts: &ScanOptions) -> Vec<PathBuf> {
+    let (files, errors) = walk_files(paths, opts, None);
+    for err in errors {
+        tracing::warn!("walk error: {err}");
+    }
+    files
 }
 
 /// Whether a walk error comes from parsing an ignore file (`.gitignore`,
@@ -271,73 +254,19 @@ fn is_ignore_file_error(err: &ignore::Error) -> bool {
     }
 }
 
-/// Like `collect_files`, but for one specific language rather than a
-/// `Ruleset` -- used by ad-hoc `--query`/`--query-file` runs, which have no
-/// ruleset at all.
-fn collect_files_for_language(
-    paths: &[PathBuf],
-    spec: &LangSpec,
-    opts: &ScanOptions,
-) -> Vec<PathBuf> {
-    let builder = build_walker(paths, opts);
-    let mut files = Vec::new();
-    for result in builder.build() {
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(err) => {
-                tracing::warn!("walk error: {err}");
-                continue;
-            }
-        };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if spec.extensions.contains(&ext) {
-            files.push(path.to_path_buf());
-        }
-    }
-    files
-}
-
-/// Every file under `paths`, whatever its extension -- for `--grep`.
-fn collect_all_files(paths: &[PathBuf], opts: &ScanOptions) -> Vec<PathBuf> {
-    let builder = build_walker(paths, opts);
-    let mut files = Vec::new();
-    for result in builder.build() {
-        match result {
-            Ok(entry) if entry.file_type().is_some_and(|t| t.is_file()) => {
-                files.push(entry.into_path());
-            }
-            Ok(_) => {}
-            Err(err) => tracing::warn!("walk error: {err}"),
-        }
-    }
-    files
-}
-
 /// Walk `paths` and return the single registered language present among
 /// matched files. Errors (naming what it found) on zero or more than one
 /// distinct language -- ad-hoc queries are grammar-specific, so an
 /// ambiguous target needs an explicit `--lang`.
 pub fn infer_language(paths: &[PathBuf], opts: &ScanOptions) -> Result<&'static LangSpec> {
-    let builder = build_walker(paths, opts);
     let mut found: Vec<&'static LangSpec> = Vec::new();
-    for result in builder.build() {
-        let Ok(entry) = result else { continue };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if let Some(spec) = registry::for_extension(ext) {
-            if !found.iter().any(|s| s.name == spec.name) {
-                found.push(spec);
-            }
+    for spec in walk_files(paths, opts, None)
+        .0
+        .iter()
+        .filter_map(|p| registry::for_path(p))
+    {
+        if !found.iter().any(|s| s.name == spec.name) {
+            found.push(spec);
         }
     }
     match found.len() {
@@ -368,7 +297,8 @@ pub fn run_query(
         return Ok((Vec::new(), ScanStats::default()));
     }
 
-    let files = collect_files_for_language(paths, spec, opts);
+    let mut files = walk_files_lenient(paths, opts);
+    files.retain(|path| registry::for_path(path).is_some_and(|s| s.name == spec.name));
 
     let per_file: Vec<Vec<Match>> = files
         .par_iter()
@@ -469,7 +399,7 @@ pub fn grep(
         return Ok((Vec::new(), ScanStats::default()));
     }
 
-    let files = collect_all_files(paths, opts);
+    let files = walk_files_lenient(paths, opts);
     let per_file: Vec<Vec<Match>> = files
         .par_iter()
         .map(|path| match fs::read(path) {
@@ -529,6 +459,7 @@ pub(crate) fn grep_source(path: &Path, source: &[u8], regex: &Regex) -> Vec<Matc
 
 /// Findings for one file after config scoping and suppressions, plus how
 /// many findings suppression comments dropped. `Err` if it can't be read.
+/// `path` already has a language with rules ([`scan`] filters for it).
 fn scan_file(
     parser: &mut Parser,
     path: &Path,
@@ -536,16 +467,9 @@ fn scan_file(
     config: &Config,
     catalog: &Catalog,
 ) -> std::io::Result<(Vec<Finding>, usize)> {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+    let Some(spec) = registry::for_path(path) else {
         return Ok((Vec::new(), 0));
     };
-    let Some(spec) = registry::for_extension(ext) else {
-        return Ok((Vec::new(), 0));
-    };
-    if ruleset.language(spec.name).is_none() {
-        return Ok((Vec::new(), 0));
-    }
-
     let source = fs::read(path)?;
     Ok(scan_source(
         parser, path, spec, &source, ruleset, config, catalog,

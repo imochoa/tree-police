@@ -71,9 +71,9 @@ no findings, `1` = findings detected (suitable for CI gates), `2` = internal err
 ├── .envrc                     # direnv: `use flake`
 ├── justfile                   # build / scan-bin / test / docker-* commands
 ├── queries/                   # flat: <label>-<code>.scm, see queries/README.md
-│   ├── rules-py.scm           # categories: forbidden, security, temporal, web, occt
+│   ├── rules-py.scm           # categories: forbidden, security, web
 │   └── rules-tf.scm           # categories: naming, conventions, security
-├── examples/tree-police/      # opt-in example repo-local rules + config.example.toml
+├── examples/tree-police/      # opt-in example repo-local rules (+ tests/ fixtures) + config.example.toml
 ├── tests/fixtures/            # whole-file good/bad samples for tests/cli.rs
 │   ├── python/
 │   └── terraform/
@@ -170,7 +170,7 @@ comment that refers to it, which is one more reason to keep them stable.
 - **The root `pyproject.toml` is not the real package.** pre-commit/prek install a `language: python` hook with `pip install .` on the repo root, so the root holds a stub that only depends on `tree-police==<version>` from PyPI. That way hook users get the prebuilt wheel instead of compiling 93 grammars. The maturin config lives in `python/pyproject.toml` (README and licenses are symlinked in). `just release` bumps the stub's pin, and `tests/packaging.rs` fails if it drifts from `Cargo.toml`. A new tag's hook can only be installed once `pypi-release.yml` has published that version.
 
 - **No regex lookaheads.** Rust's `regex` crate rejects `(?!...)` / `(?=...)`. Split into separate `#not-match?` / `#match?` predicates on the same capture instead.
-- **A predicate can't reference the capture on its own enclosing node.** A node's capture is only declared at its closing paren, so a predicate that's one of that node's *own children* comes before the capture exists, textually — `(node (child) (#pred? @x) ) @x` fails to compile ("Invalid capture name"). Wrap the captured node and the predicate together in one more pair of parens instead — `((node (child)) @x (#pred? @x ...))` — so they become siblings at the outer level, where ordering works. See `missing_route_validation` in `queries/rules-py.scm` (and `bare_except`/`todo`, which use the same wrapping).
+- **A predicate can't reference the capture on its own enclosing node.** A node's capture is only declared at its closing paren, so a predicate that's one of that node's *own children* comes before the capture exists, textually — `(node (child) (#pred? @x) ) @x` fails to compile ("Invalid capture name"). Wrap the captured node and the predicate together in one more pair of parens instead — `((node (child)) @x (#pred? @x ...))` — so they become siblings at the outer level, where ordering works. See `missing_route_validation` in `examples/tree-police/frameworks-py.scm` (and `bare_except`/`todo`, which use the same wrapping).
 - **A predicate at the top level of a query is rejected.** tree-sitter accepts `(node) @x (#eq? @x "y")` (predicate outside any parens) but attaches the predicate to nothing, so the pattern matches everything; confirmed for plain nodes, fielded nodes and `[...]` alternations. `rules::check_top_level_predicates` now fails the load (and `--query`) with a pointer to the fix: wrap them, `((node) @x (#eq? @x "y"))`.
 - **Only literal strings are visible to queries.** Interpolated expressions (`"${var.env}-thing"`) aren't matched against string predicates — those need runtime validation elsewhere.
 - **`#set!` severity + `_`-helper captures are load-bearing.** The one non-`_` capture per pattern is the reported rule ID; severity comes from `(#set! severity …)` (default `warning`).
@@ -184,7 +184,7 @@ comment that refers to it, which is one more reason to keep them stable.
 - Prefer declarative predicates (`#eq?`, `#match?`, `#not-match?`) over broad structural matches.
 - Capture names are the rule ID surfaced to users — make them descriptive (`hardcoded_provider_credentials`, not `bad1`).
 - Keep one logical rule per capture name; combine predicates rather than duplicating patterns.
-- Built-in rules must hold for any codebase. Org-specific conventions (a bucket prefix, a role-name suffix) go in `examples/tree-police/` as copyable repo-local rules, not in `queries/`: a placeholder like `acme-` fires on every real resource.
+- Built-in rules must hold for any codebase. Org-specific conventions (a bucket prefix, a role-name suffix, one framework's decorators) go in `examples/tree-police/` as copyable repo-local rules, not in `queries/`: a placeholder like `acme-` fires on every real resource.
 - A repo-local rule with the same ID as a built-in one replaces it (`rules::replace_overridden_builtins` disables the built-in patterns). That's the supported way to retune a built-in rule.
 
 ## Credits

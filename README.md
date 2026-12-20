@@ -133,8 +133,10 @@ is not using.
 A repo-local rule with the same ID as a built-in one replaces it: the built-in
 version stops running, so you can tighten or loosen a built-in rule without
 getting every finding twice. [`examples/tree-police/`](examples/tree-police/)
-has a starter set (an org bucket prefix and a role-name suffix, which used to
-be built in) and an example config.
+has a starter set, all of which used to be built in: an org bucket prefix and
+a role-name suffix (`naming-tf.scm`), Temporal, Flask/pydantic and OCCT rules
+(`frameworks-py.scm`), fixtures for them under `tests/`, and an example
+config.
 
 ## Config file
 
@@ -149,10 +151,10 @@ exclude = ["vendor/", "archive/**"]
 # Turn rules off everywhere.
 disable = ["nested_ternary", "category:web"]
 
-# Only run the temporal rules under src/workflows/.
+# Only run the Terraform naming rules on the live stacks.
 [[scope]]
-rules = ["category:temporal"]
-paths = ["src/workflows/"]
+rules = ["category:naming"]
+paths = ["terraform/live/"]
 
 # Run forbidden_print everywhere except tests and scripts.
 [[scope]]
@@ -207,8 +209,8 @@ eval(trusted_expr)
 | `tree-police: ignore-next-line` | that start on the line after the comment |
 | `tree-police: ignore-file` | anywhere in the file, wherever the comment is |
 
-The `[...]` list takes the same selectors as the config file. Leave it out
-to suppress every rule. Anything after the directive, such as a reason, is
+The `[...]` list takes the same selectors as the config file (a space before
+the `[` is fine). Leave it out to suppress every rule. Anything after the directive, such as a reason, is
 ignored. Only real comments count, so the same text inside a string literal
 does nothing. An unknown selector prints a warning on stderr and suppresses
 nothing; it never falls back to "every rule". The pretty report's summary
@@ -260,8 +262,8 @@ sizing up a rollout), `json` and `jsonl`.
 
 ## What's covered
 
-Rules exist today for **Python** (`forbidden`, `security`, `temporal`, `web`,
-`occt` categories) and **Terraform/HCL** (`naming`, `conventions`, `security`). Both
+Rules exist today for **Python** (`forbidden`, `security`, `web` categories)
+and **Terraform/HCL** (`naming`, `conventions`, `security`). Both
 rule sets are a small illustrative starting point, not an exhaustive policy —
 extend them or add your own via a repo-local `.tree-police/` directory (see
 above).

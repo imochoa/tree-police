@@ -17,12 +17,13 @@
   require_serial: true
 
 # Same scan via the ghcr.io image, for machines that prefer Docker over a
-# Python environment.
+# Python environment. The tag is pinned to this release (`just release`
+# rewrites it, tests/packaging.rs checks it): `latest` follows main.
 - id: tree-police-docker
   name: tree-police (AST pattern scan, Docker)
   description: >-
     Same as `tree-police`, run from the ghcr.io/imochoa/tree-police image.
-  entry: ghcr.io/imochoa/tree-police:latest --fail-on error --format compact
+  entry: ghcr.io/imochoa/tree-police:0.3.0 --fail-on error --format compact
   language: docker_image
   pass_filenames: true
   verbose: true

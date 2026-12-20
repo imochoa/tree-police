@@ -16,7 +16,7 @@ use tree_sitter::{Parser as TsParser, Query};
 
 use tree_police::baseline::Baseline;
 use tree_police::casetest;
-use tree_police::config::{Catalog, Config, Selector};
+use tree_police::config::{absolute_normalized, Catalog, Config, Selector};
 use tree_police::history::History;
 use tree_police::registry;
 use tree_police::report::{self, Format};
@@ -336,7 +336,7 @@ fn run(args: Args) -> Result<i32> {
     let opts = ScanOptions {
         respect_gitignore: !args.no_ignore,
         hidden: args.hidden,
-        skip_dirs: vec![std::path::absolute(args.rules_dir.join("tests"))?],
+        skip_dirs: vec![absolute_normalized(&args.rules_dir.join("tests"))?],
     };
     let catalog = Catalog::from_ruleset(&ruleset);
     // A typo here would filter out every finding and pass silently.
@@ -366,7 +366,7 @@ fn run(args: Args) -> Result<i32> {
     if let Some(history) = &history {
         // No baseline here: it records working-tree paths, which history
         // findings never match.
-        let (mut hits, stats) = history.scan(&ruleset, &config)?;
+        let (mut hits, stats) = history.scan(&ruleset, &config, &opts)?;
         hits.retain(|hit| keep(&hit.item));
         report::render_history(args.format, history, &hits, &stats, &mut out)?;
         out.flush().ok();
@@ -469,10 +469,10 @@ fn exit_code<'a>(fail_on: FailOn, findings: impl IntoIterator<Item = &'a Finding
 /// `<rules-dir>/baseline.json` to the rules dir's parent (the repo root).
 fn baseline_location(args: &Args) -> Result<(PathBuf, PathBuf)> {
     let (path, anchor) = match &args.baseline {
-        Some(path) => (path.clone(), std::path::absolute(path)?),
+        Some(path) => (path.clone(), absolute_normalized(path)?),
         None => (
             args.rules_dir.join("baseline.json"),
-            std::path::absolute(&args.rules_dir)?,
+            absolute_normalized(&args.rules_dir)?,
         ),
     };
     let root = anchor.parent().unwrap_or(&anchor).to_path_buf();
