@@ -79,8 +79,7 @@ accidentally trip an unrelated rule from another category — e.g. a
 `forbidden` category's `forbidden_print`. `tests/query_cases.rs`'s stray-match
 check catches this; when it does, either pick example code that doesn't
 collide, or add the extra assertion if the overlap is real rule behavior
-worth documenting (see `tests/query-cases/python/temporal-patterns.py`'s
-`bare_except` case for the latter).
+worth documenting.
 
 > **Note:** `#not-has-ancestor?` and other non-core predicates are silently
 > treated as unsatisfied by this binary's matcher (only

@@ -100,11 +100,14 @@ impl Baseline {
     /// Replace the entries for every file in `scanned` with `findings`,
     /// keeping entries for files this run didn't scan, and write the result.
     /// That makes a partial run (e.g. pre-commit's changed files) safe.
+    /// Entries for files that no longer exist are dropped, so a deleted or
+    /// renamed file's entries can't hide findings in a later file of that name.
     /// Returns the total number of baselined findings written.
     pub fn update(mut self, scanned: &[PathBuf], findings: &[Finding]) -> Result<usize> {
         let scanned: HashSet<String> = scanned.iter().map(|p| self.rel(p)).collect();
+        let root = &self.root;
         self.counts
-            .retain(|(file, _, _), _| !scanned.contains(file));
+            .retain(|(file, _, _), _| !scanned.contains(file) && root.join(file).exists());
         for f in findings {
             *self.counts.entry(self.key(f)).or_insert(0) += 1;
         }
@@ -146,7 +149,9 @@ impl Baseline {
     /// their absolute path.
     fn rel(&self, path: &Path) -> String {
         let abs = absolute_normalized(path).unwrap_or_else(|_| path.to_path_buf());
-        let rel = abs.strip_prefix(&self.root).unwrap_or(&abs);
+        let Ok(rel) = abs.strip_prefix(&self.root) else {
+            return abs.to_string_lossy().into_owned();
+        };
         rel.components()
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
@@ -183,6 +188,8 @@ mod tests {
         let path = root.join("baseline.json");
         let a = root.join("a.py");
         let b = root.join("b.py");
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "").unwrap();
         let a = a.to_str().unwrap();
         let b = b.to_str().unwrap();
 
@@ -214,6 +221,14 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"file\": \"a.py\""), "{text}");
         assert!(!text.contains("b.py"), "{text}");
+
+        // Once a.py is gone, any update drops its entry, scanned or not.
+        fs::remove_file(a).unwrap();
+        let total = Baseline::load(path.clone(), root.clone())
+            .unwrap()
+            .update(&[], &[])
+            .unwrap();
+        assert_eq!(total, 0);
     }
 
     #[test]
@@ -223,5 +238,10 @@ mod tests {
         assert_eq!(baseline.rel(Path::new("/repo/src/a.py")), "src/a.py");
         assert_eq!(baseline.rel(Path::new("/repo/lib/../src/a.py")), "src/a.py");
         assert_eq!(baseline.rel(Path::new("/repo/./src/a.py")), "src/a.py");
+        // Outside the root: the plain absolute path, not `//elsewhere/a.py`.
+        assert_eq!(
+            baseline.rel(Path::new("/elsewhere/a.py")),
+            "/elsewhere/a.py"
+        );
     }
 }

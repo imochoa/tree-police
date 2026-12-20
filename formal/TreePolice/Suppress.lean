@@ -85,7 +85,7 @@ def parseDirective (text : List Char) : Option (Except DirectiveError RawDirecti
   let (word, rest) := (trimStart after).span isWordChar
   pure <| match kindOf? word with
     | none => .error (.unrecognized word)
-    | some kind => (parseSelectors rest).map fun sels => { kind, selectors := sels }
+    | some kind => (parseSelectors (trimStart rest)).map fun sels => { kind, selectors := sels }
 
 /-! ### Properties of the parser -/
 
@@ -106,11 +106,24 @@ theorem parseDirective_none_of_afterMarker {text : List Char}
     (h : afterMarker text = none) : parseDirective text = none := by
   simp [parseDirective, h]
 
-/-- The finding behind `tree-police: ignore [x]`: one space before the
-bracket and the selector list is silently dropped, so the comment
-suppresses *every* rule on that line instead of just `x`. -/
+/-- Whitespace before the `[…]` list never drops it. The model used to
+read `tree-police: ignore [x]` as a bare `ignore`, which suppressed *every*
+rule on the line instead of just `x` (docs/formal-methods.md, Phase 5). -/
+theorem trimStart_ws_bracket {ws rest : List Char} (hws : ws.all isWs = true) :
+    trimStart (ws ++ '[' :: rest) = '[' :: rest := by
+  induction ws with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at hws
+    simp only [trimStart, List.cons_append, List.dropWhile_cons, hws.1, if_true] at ih ⊢
+    exact ih hws.2
+
+theorem parseSelectors_ws_bracket {ws rest : List Char} (hws : ws.all isWs = true) :
+    parseSelectors (trimStart (ws ++ '[' :: rest)) = parseSelectors ('[' :: rest) := by
+  rw [trimStart_ws_bracket hws]
+
 example : parseDirective "# tree-police: ignore [x]".toList
-    = some (.ok { kind := .ignore, selectors := none }) := by
+    = some (.ok { kind := .ignore, selectors := some ["x".toList] }) := by
   rfl
 
 example : parseDirective "# tree-police: ignore[x]".toList

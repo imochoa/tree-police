@@ -1002,6 +1002,11 @@ pub fn for_extension(ext: &str) -> Option<&'static LangSpec> {
     LANGUAGES.iter().find(|spec| spec.extensions.contains(&ext))
 }
 
+/// The language for `path`'s file extension, if one is registered.
+pub fn for_path(path: &std::path::Path) -> Option<&'static LangSpec> {
+    for_extension(path.extension()?.to_str()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

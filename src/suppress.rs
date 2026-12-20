@@ -183,7 +183,9 @@ pub fn parse_directive(text: &str) -> Option<Result<RawDirective<'_>, DirectiveE
         "ignore-file" => Kind::IgnoreFile,
         other => return Some(Err(DirectiveError::Unrecognized(other))),
     };
-    let selectors = match rest.strip_prefix('[') {
+    // `ignore [x]` and `ignore[x]` mean the same; dropping the list on a
+    // space would widen the comment to every rule.
+    let selectors = match rest.trim_start().strip_prefix('[') {
         None => None,
         Some(list) => {
             let Some(end) = list.find(']') else {

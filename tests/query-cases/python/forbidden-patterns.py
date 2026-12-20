@@ -10,9 +10,8 @@
 # negative example sit side by side below -- no separate "clean" section.
 #
 # Every fixture is checked against *all* rules, not just its own category,
-# so a negative example here must also avoid tripping a security/temporal
-# rule by accident (see security-patterns.py and temporal-patterns.py for
-# cases where that happened).
+# so a negative example here must also avoid tripping a security/web rule
+# by accident (see security-patterns.py for a case where that happened).
 
 print("debug")
 # <- @forbidden_print
@@ -31,6 +30,10 @@ try:
 except:
     pass
 # <- @bare_except
+try:
+    do_thing()
+except ValueError:
+    pass
 
 os.system("rm -rf /tmp/cache")
 # <- @os_system_usage

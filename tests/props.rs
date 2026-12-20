@@ -99,14 +99,13 @@ proptest! {
     }
 }
 
-/// Pinned behaviour found by exploring the model: a space between the
-/// directive and its `[…]` drops the list, so the comment suppresses every
-/// rule. Flip this test if that gets changed to a warning or an error.
+/// Found by exploring the model: a space between the directive and its
+/// `[…]` used to drop the list, so the comment suppressed every rule.
 #[test]
-fn space_before_selector_list_widens_to_every_rule() {
+fn space_before_selector_list_keeps_the_list() {
     let d = parse_directive("# tree-police: ignore [forbidden_print]")
         .unwrap()
         .unwrap();
     assert_eq!(d.kind, Kind::Ignore);
-    assert_eq!(d.selectors, None);
+    assert_eq!(d.selectors, Some(vec!["forbidden_print"]));
 }
