@@ -47,7 +47,7 @@ jobs:
 
   build-macos:
     # Native builds, one job per arch -- GH's macos-15-intel runner is
-    # Intel, macos-14 is Apple Silicon (GH's "-latest"/bare "macos-NN"
+    # Intel, macos-15 is Apple Silicon (GH's "-latest"/bare "macos-NN"
     # labels default to Apple Silicon now; Intel needs the explicit
     # "-intel" suffix), so `cargo build --release` with no explicit
     # --target already produces the right binary for each; no cross-compile
@@ -58,7 +58,7 @@ jobs:
         include:
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
