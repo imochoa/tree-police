@@ -11,7 +11,6 @@ use clap::{ArgAction, CommandFactory, Parser, ValueHint};
 use clap_complete::Shell;
 use owo_colors::OwoColorize;
 use regex::bytes::Regex;
-use tracing_subscriber::EnvFilter;
 use tree_sitter::{Parser as TsParser, Query};
 
 use tree_police::baseline::Baseline;
@@ -194,8 +193,15 @@ struct Args {
 
     /// Write the current findings to the baseline file (default
     /// `<rules-dir>/baseline.json`) instead of reporting them, and exit 0.
-    /// Entries for files this run didn't scan are kept.
-    #[arg(long, conflicts_with_all = ["no_baseline", "query", "query_file", "list_rules", "test"])]
+    /// Entries for files this run didn't scan are kept. Always records every
+    /// rule, so it can't be combined with --rule/--category/--min-severity.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "no_baseline", "query", "query_file", "list_rules", "test",
+            "rules", "categories", "min_severity",
+        ]
+    )]
     update_baseline: bool,
 
     /// Check annotated rule fixtures (`# <- @rule_id` under the line that
@@ -216,24 +222,44 @@ struct Args {
     #[arg(long, value_name = "SHELL", exclusive = true)]
     completions: Option<Shell>,
 
-    /// Increase logging verbosity (-v = info, -vv = debug, -vvv = trace).
+    /// Also say which built-in rules a repo-local rule replaces.
     #[arg(short, long, action = ArgAction::Count)]
     verbose: u8,
 }
 
 fn main() {
-    let args = Args::parse();
-    if let Err(err) = init_tracing(args.verbose) {
-        eprintln!("error: {err}");
-        std::process::exit(2);
-    }
-    match run(args) {
+    match run(Args::parse()) {
         Ok(code) => std::process::exit(code),
+        // The reader left (`tree-police … | head`): nothing went wrong.
+        Err(err) if is_broken_pipe(&err) => std::process::exit(0),
         Err(err) => {
-            tracing::error!("{err:#}");
+            eprintln!("error: {err:#}");
             std::process::exit(2);
         }
     }
+}
+
+/// Whether `err` is a write to a closed stdout.
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let kind = match cause.downcast_ref::<serde_json::Error>() {
+            Some(json) => json.io_error_kind(),
+            None => cause.downcast_ref::<std::io::Error>().map(|io| io.kind()),
+        };
+        kind == Some(std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+/// `rendered`, with a closed stdout counted as success: a lint gate's exit
+/// code must still come from its findings, not from who read the report.
+fn ignore_broken_pipe(rendered: Result<()>) -> Result<()> {
+    rendered.or_else(|err| {
+        if is_broken_pipe(&err) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    })
 }
 
 fn run(args: Args) -> Result<i32> {
@@ -320,6 +346,13 @@ fn run(args: Args) -> Result<i32> {
 
     warn_if_rules_dir_is_at_repo_root(&args.rules_dir);
     let ruleset = rules::load_with_extra(Some(&args.rules_dir))?;
+    if args.verbose > 0 {
+        let patterns = ruleset.languages().iter().flat_map(|l| &l.queries);
+        for replaced in patterns.flat_map(|q| q.patterns()).filter(|p| p.replaced) {
+            let id = &replaced.rule_id;
+            eprintln!("note: repo-local rule {id} replaces the built-in rule");
+        }
+    }
     let mut out = anstream::stdout();
 
     if args.list_rules {
@@ -368,7 +401,13 @@ fn run(args: Args) -> Result<i32> {
         // findings never match.
         let (mut hits, stats) = history.scan(&ruleset, &config, &opts)?;
         hits.retain(|hit| keep(&hit.item));
-        report::render_history(args.format, history, &hits, &stats, &mut out)?;
+        ignore_broken_pipe(report::render_history(
+            args.format,
+            history,
+            &hits,
+            &stats,
+            &mut out,
+        ))?;
         out.flush().ok();
         return Ok(exit_code(args.fail_on, hits.iter().map(|hit| &hit.item)));
     }
@@ -401,7 +440,7 @@ fn run(args: Args) -> Result<i32> {
 
     findings.retain(keep);
 
-    report::render(args.format, &findings, &stats, &mut out)?;
+    ignore_broken_pipe(report::render(args.format, &findings, &stats, &mut out))?;
     out.flush().ok();
     if report_scan_errors(&stats.errors) {
         return Ok(2);
@@ -423,8 +462,8 @@ fn warn_if_rules_dir_is_at_repo_root(rules_dir: &Path) {
     };
     let found = top.join(".tree-police");
     if top != cwd && found.is_dir() {
-        tracing::warn!(
-            "no .tree-police/ in the current directory, so {} is not used; pass `--rules-dir {}` to use it",
+        eprintln!(
+            "warning: no .tree-police/ in the current directory, so {} is not used; pass `--rules-dir {}` to use it",
             found.display(),
             found.display()
         );
@@ -445,11 +484,11 @@ fn check_paths_exist(paths: &[PathBuf]) -> Result<()> {
 /// were any, in which case the results are incomplete and the run fails.
 fn report_scan_errors(errors: &[String]) -> bool {
     for err in errors {
-        tracing::error!("{err}");
+        eprintln!("error: {err}");
     }
     if !errors.is_empty() {
-        tracing::error!(
-            "could not scan {} path(s); the results are incomplete",
+        eprintln!(
+            "error: could not scan {} path(s); the results are incomplete",
             errors.len()
         );
     }
@@ -505,7 +544,7 @@ fn run_fixture_tests(
         .languages()
         .iter()
         .flat_map(|l| l.queries.iter().filter(|q| !q.embedded))
-        .flat_map(|q| q.patterns().iter().filter_map(|p| p.rule_id.as_deref()))
+        .flat_map(|q| q.patterns().iter().map(|p| p.rule_id.as_str()))
         .collect();
 
     let mut assertion_count = 0;
@@ -620,20 +659,4 @@ fn fail_threshold(fail_on: FailOn) -> Option<Severity> {
         FailOn::Warning => Some(Severity::Warning),
         FailOn::Error => Some(Severity::Error),
     }
-}
-
-fn init_tracing(verbose: u8) -> Result<()> {
-    let fallback = match verbose {
-        0 => "warn",
-        1 => "info",
-        2 => "debug",
-        _ => "trace",
-    };
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(fallback));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .try_init()
-        .map_err(|err| anyhow!("could not initialize diagnostics: {err}"))
 }

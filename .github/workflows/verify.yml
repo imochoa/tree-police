@@ -1,8 +1,9 @@
 name: Verify
 
-# Tests, the Lean model's proofs, Rust-vs-Lean differential testing, and a
-# short fuzzing run on every PR; a longer fuzzing run nightly. See
-# docs/formal-methods.md.
+# The Lean model's proofs, Rust-vs-Lean differential testing, and a short
+# fuzzing run on every PR; a longer fuzzing run nightly. See
+# docs/formal-methods.md. The test suite itself (property tests included)
+# runs in ci.yml.
 on:
   pull_request:
   push:
@@ -22,25 +23,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test
-        env:
-          PROPTEST_CASES: "5000"
-
   lean:
     # Proofs are checked by `lake build`: a failing proof is a build error.
     # `sorry` only warns, so it gets its own check.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: leanprover/lean-action@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
         with:
           lake-package-directory: formal
           auto-config: false
@@ -48,8 +38,10 @@ jobs:
       - name: No sorry
         run: "! grep -rnw --include='*.lean' sorry formal --exclude-dir=.lake"
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Differential test (Rust vs Lean model)
         run: cargo test --test lean_oracle
         env:
@@ -63,17 +55,19 @@ jobs:
       matrix:
         target: [parse_directive, selector_roundtrip, suppress_python]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-fuzz
       # The corpus libFuzzer grows is kept between runs, so each run starts
       # from everything earlier runs found instead of from scratch.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -86,7 +80,7 @@ jobs:
           cargo fuzz run -s none --target x86_64-unknown-linux-gnu ${{ matrix.target }} --
           -max_total_time=${{ github.event_name == 'schedule' && '900' || inputs.fuzz_seconds || '60' }}
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

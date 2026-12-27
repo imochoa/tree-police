@@ -1261,3 +1261,153 @@ fn completions_cannot_be_combined_with_a_scan() {
         .assert()
         .code(2);
 }
+
+// ---- 2026-12-27 audit regressions ----
+
+#[test]
+fn overlapping_path_arguments_scan_a_file_once() {
+    let repo = temp_repo(&[("src/m.py", "print(1)\n")]);
+    assert_eq!(findings_in(&repo, &["src", "src/m.py"]).len(), 1);
+
+    // A baseline written from overlapping paths must not record the finding
+    // twice, or a second copy of the line would be hidden later.
+    tree_police()
+        .current_dir(repo.path())
+        .args(["--update-baseline", ".", "src"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 1 finding(s)"));
+}
+
+#[test]
+fn an_inner_pattern_matching_twice_is_one_finding() {
+    let repo = temp_repo(&[(
+        "sg.tf",
+        "resource \"aws_security_group\" \"web\" {\n  name = \"web\"\n  \
+         ingress {\n    from_port = 80\n  }\n  ingress {\n    from_port = 443\n  }\n}\n",
+    )]);
+    let findings = findings_in(&repo, &[]);
+    assert_eq!(rule_lines(&findings, "inline_sg_ingress_rule"), vec![1]);
+}
+
+#[test]
+fn a_rule_pattern_without_exactly_one_rule_id_fails_the_load() {
+    for (rule, expected) in [
+        (
+            "(assignment left: (identifier) @lhs right: (integer) @rhs)",
+            "found 2 @lhs @rhs",
+        ),
+        ("(call function: (identifier) @_only_helper)", "found 0"),
+    ] {
+        let repo = temp_repo(&[("a.py", "q = 5\n"), (".tree-police/local-py.scm", rule)]);
+        tree_police()
+            .current_dir(repo.path())
+            .arg(".")
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(expected));
+    }
+}
+
+#[test]
+fn a_long_line_is_cut_in_snippets() {
+    let line = format!("print(1); {}\n", "x = 1; ".repeat(200));
+    let repo = temp_repo(&[("a.py", &line)]);
+    let output = tree_police()
+        .current_dir(repo.path())
+        .args(["--format", "json", "--fail-on", "none", "."])
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let snippet = value[0]["snippet"].as_str().unwrap();
+    assert!(snippet.starts_with("print(1); x = 1;"), "{snippet}");
+    assert!(snippet.ends_with('…') && snippet.len() <= 403, "{snippet}");
+}
+
+#[test]
+fn a_closed_stdout_is_not_an_error_and_keeps_the_exit_code() {
+    let repo = temp_repo(&[("a.py", &"print(1)\n".repeat(20_000))]);
+    let run = |args: &[&str]| {
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("tree-police"))
+            .current_dir(repo.path())
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take()); // the reader goes away, like `| head`
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    // The lint gate still fails on its findings; a search still exits 0.
+    assert_eq!(run(&["--format", "jsonl", "."]), (Some(1), String::new()));
+    assert_eq!(
+        run(&["--grep", "print", "--format", "jsonl", "."]),
+        (Some(0), String::new())
+    );
+}
+
+#[test]
+fn update_baseline_rejects_finding_filters() {
+    let repo = temp_repo(&[("a.py", "print(1)\n")]);
+    for filter in [
+        ["--rule", "forbidden_print"],
+        ["--category", "security"],
+        ["--min-severity", "error"],
+    ] {
+        tree_police()
+            .current_dir(repo.path())
+            .arg("--update-baseline")
+            .args(filter)
+            .arg(".")
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+    assert!(!repo.path().join(".tree-police/baseline.json").exists());
+}
+
+#[test]
+fn ignore_next_line_works_when_the_comment_node_holds_the_line_break() {
+    // tree-sitter-ini's comment node ends at column 0 of the following line.
+    let repo = temp_repo(&[
+        (
+            "a.ini",
+            "[s]\n; tree-police: ignore-next-line\nk = 1\nk = 2\n",
+        ),
+        (
+            ".tree-police/local-ini.scm",
+            "((setting (setting_name) @_n) @no_k (#eq? @_n \"k\"))\n",
+        ),
+    ]);
+    assert_eq!(rule_lines(&findings_in(&repo, &[]), "no_k"), vec![4]);
+}
+
+#[test]
+fn git_history_at_head_is_per_path_not_per_content() {
+    let repo = temp_repo(&[("old.py", "print(\"debug\")\n")]);
+    let dir = repo.path();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "one"]);
+    git(dir, &["mv", "old.py", "new.py"]);
+    git(dir, &["commit", "-q", "-m", "two"]);
+
+    let text = history_output(&repo, &["--format", "json"]);
+    let value: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let at_head: Vec<_> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["file"].as_str().unwrap(),
+                hit["at_head"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(at_head, vec![("old.py", false), ("new.py", true)]);
+}

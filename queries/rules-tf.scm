@@ -233,6 +233,17 @@
   (#set! description "CIDR block open to the entire internet (0.0.0.0/0)")
 ) @open_cidr_block
 
+; The same on the standalone rule resources
+; (aws_vpc_security_group_ingress_rule/_egress_rule), which take one CIDR.
+(attribute
+  (identifier) @_attr (#eq? @_attr "cidr_ipv4")
+  (expression (literal_value (string_lit
+    (template_literal) @_cidr (#eq? @_cidr "0.0.0.0/0"))))
+  (#set! severity "error")
+  (#set! category "security")
+  (#set! description "CIDR block open to the entire internet (0.0.0.0/0)")
+) @open_cidr_block
+
 ; IAM policy with wildcard actions
 (attribute
   (identifier) @_attr (#eq? @_attr "actions")
@@ -260,8 +271,9 @@
 ) @wildcard_iam_resource
 
 ; Variable with "password", "secret", "token" or "api_key" in the name and a
-; non-empty default value. Empty defaults ("", {}, [], null) are the usual
-; "set it via TF_VAR_*" placeholder, not a hardcoded secret.
+; non-empty string as its default. An empty default ("", {}, [], null) is the
+; usual "set it via TF_VAR_*" placeholder, and a number or bool is a setting
+; (`token_ttl_seconds = 3600`), not a secret.
 (block
   (identifier) @_block_type (#eq? @_block_type "variable")
   (string_lit
@@ -269,7 +281,7 @@
   (body
     (attribute
       (identifier) @_attr (#eq? @_attr "default")
-      (expression) @_value (#not-match? @_value "^(\"\"|\\{\\s*\\}|\\[\\s*\\]|null)$")))
+      (expression (literal_value (string_lit (template_literal))))))
   (#set! severity "error")
   (#set! category "security")
   (#set! description "Sensitive variable with a hardcoded default value")

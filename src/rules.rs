@@ -17,7 +17,8 @@
 //!
 //! Capture names that begin with `_` are *helper* captures — they exist only to
 //! drive predicates (`#eq?`, `#match?`, …) and are never reported. The single
-//! non-helper capture in a pattern is its rule ID.
+//! non-helper capture in a pattern is its rule ID; a pattern with none or
+//! several fails the load.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,7 +26,7 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use include_dir::{include_dir, Dir};
-use tree_sitter::Query;
+use tree_sitter::{CaptureQuantifier, Query};
 
 use crate::registry::{self, LangSpec};
 use crate::severity::Severity;
@@ -36,7 +37,7 @@ static QUERIES_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/queries");
 #[derive(Debug, Clone)]
 pub struct PatternMeta {
     /// The reportable rule ID (the pattern's single non-helper capture name).
-    pub rule_id: Option<String>,
+    pub rule_id: String,
     pub severity: Severity,
     /// Human-readable explanation, shown per-finding and in `--list-rules`.
     pub description: Option<String>,
@@ -140,12 +141,16 @@ pub fn load_with_extra(extra_dir: Option<&Path>) -> Result<Ruleset> {
 
     if let Some(dir) = extra_dir {
         if dir.is_dir() {
-            let mut extra: Vec<_> = fs::read_dir(dir)
-                .with_context(|| format!("could not read rules dir {}", dir.display()))?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "scm"))
-                .collect();
+            // An entry that can't be read fails the load: skipping it would
+            // silently drop a rule file.
+            let mut extra = fs::read_dir(dir)
+                .and_then(|entries| {
+                    entries
+                        .map(|e| e.map(|e| e.path()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+                .with_context(|| format!("could not read rules dir {}", dir.display()))?;
+            extra.retain(|p| p.extension().is_some_and(|e| e == "scm"));
             extra.sort();
             for path in extra {
                 let label = path.to_string_lossy().into_owned();
@@ -181,20 +186,16 @@ fn replace_overridden_builtins(queries: &mut [CompiledQuery]) {
     let local: HashSet<String> = queries
         .iter()
         .filter(|q| !q.embedded)
-        .flat_map(|q| q.patterns.iter().filter_map(|p| p.rule_id.clone()))
+        .flat_map(|q| q.patterns.iter().map(|p| p.rule_id.clone()))
         .collect();
     if local.is_empty() {
         return;
     }
     for cq in queries.iter_mut().filter(|q| q.embedded) {
         for (i, meta) in cq.patterns.iter_mut().enumerate() {
-            let Some(id) = meta.rule_id.as_deref() else {
-                continue;
-            };
-            if local.contains(id) {
+            if local.contains(&meta.rule_id) {
                 cq.query.disable_pattern(i);
                 meta.replaced = true;
-                tracing::info!("repo-local rule {id} replaces the built-in rule");
             }
         }
     }
@@ -321,16 +322,33 @@ fn compile(
             }
         }
 
-        // Slice this pattern's source text to recover its rule ID (the single
-        // non-helper `@capture`). Used only for `--list-rules`; the scanner
-        // derives the rule ID from the matched capture directly.
-        let start = query.start_byte_for_pattern(i);
-        let end = if i + 1 < count {
-            query.start_byte_for_pattern(i + 1)
-        } else {
-            source.len()
+        // The rule ID is the pattern's one reportable capture. Zero or two
+        // must fail the load: with none the rule never fires, with two the
+        // scanner reports one name while `--rule` accepts the other, and
+        // either way a gate passes silently.
+        let reportable: Vec<&str> = query
+            .capture_quantifiers(i)
+            .iter()
+            .zip(&capture_names)
+            .filter(|(q, name)| **q != CaptureQuantifier::Zero && !name.starts_with('_'))
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let [rule_id] = reportable[..] else {
+            let line = source[..query.start_byte_for_pattern(i)]
+                .matches('\n')
+                .count()
+                + 1;
+            bail!(
+                "line {line}: a pattern needs exactly one capture without a leading `_` \
+                 (its rule ID), found {}{}; prefix predicate-only captures with `_`",
+                reportable.len(),
+                reportable
+                    .iter()
+                    .map(|name| format!(" @{name}"))
+                    .collect::<String>()
+            );
         };
-        let rule_id = primary_capture_in(&source[start..end]);
+        let rule_id = rule_id.to_string();
 
         patterns.push(PatternMeta {
             rule_id,
@@ -349,59 +367,6 @@ fn compile(
         helper_captures,
         capture_names,
     })
-}
-
-/// Find the last non-helper `@capture` name in a pattern's source slice.
-///
-/// The slice runs from this pattern's start byte to the *next* pattern's
-/// start byte (or EOF), so it includes any `;` comment trailing the
-/// pattern's closing paren -- comments must be skipped while scanning, or a
-/// `@word`-shaped mention in prose (e.g. "isn't @activity/@workflow
-/// decorated") gets mistaken for the pattern's reportable capture. Confirmed
-/// by testing: this previously picked up `@workflow` from exactly such a
-/// comment and reported it as the rule ID instead of the real capture.
-///
-/// String literals (predicate regex arguments, `#set!` values) get the same
-/// treatment, for the same reason: a regex like `"@validate\\("` contains a
-/// `@word`-shaped substring that isn't a capture reference. Also confirmed
-/// by testing -- missing_route_validation's own `#not-match?` argument
-/// shadowed its real capture name this way before strings were skipped too.
-fn primary_capture_in(slice: &str) -> Option<String> {
-    let bytes = slice.as_bytes();
-    let mut result = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b';' {
-            i = bytes[i..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |p| i + p + 1);
-        } else if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
-            i = (i + 1).min(bytes.len());
-        } else if bytes[i] == b'@' {
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.' | b'-'))
-            {
-                j += 1;
-            }
-            if j > start {
-                let name = &slice[start..j];
-                if !name.starts_with('_') {
-                    result = Some(name.to_string());
-                }
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -438,6 +403,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_needs_exactly_one_reportable_capture() {
+        let rule_ids = |source| -> Vec<String> {
+            let (_, cq) = compile_for_label("t-py.scm", source, false).unwrap();
+            cq.patterns().iter().map(|p| p.rule_id.clone()).collect()
+        };
+        // Helpers, predicate arguments, comments and strings are not captures.
+        assert_eq!(
+            rule_ids(
+                "((call function: (identifier) @_f) @one (#not-match? @one \"@validate\"))\n\
+                 ; isn't @activity/@workflow decorated\n\
+                 [(integer) @two (float) @two]"
+            ),
+            ["one", "two"]
+        );
+        for (bad, expected) in [
+            (
+                "(assignment left: (identifier) @lhs right: (integer) @rhs)",
+                "found 2 @lhs @rhs",
+            ),
+            ("(integer) @ok\n(call) @_only_helper", "line 2"),
+            ("(identifier)", "found 0"),
+        ] {
+            let err = match compile_for_label("t-py.scm", bad, false) {
+                Ok(_) => panic!("accepted: {bad}"),
+                Err(err) => format!("{err:#}"),
+            };
+            assert!(err.contains(expected), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn invalid_severity_is_rejected() {
         let good = "((identifier) @x (#set! severity \"error\"))";
         let (_, cq) = compile_for_label("t-py.scm", good, false).unwrap();
@@ -456,36 +452,5 @@ mod tests {
                 "{bad}: {err}"
             );
         }
-    }
-
-    #[test]
-    fn primary_capture_ignores_helpers() {
-        let slice = "(call function: (identifier) @_func (#eq? @_func \"print\")) @forbidden_print";
-        assert_eq!(
-            primary_capture_in(slice).as_deref(),
-            Some("forbidden_print")
-        );
-    }
-
-    #[test]
-    fn primary_capture_ignores_at_mentions_in_trailing_comments() {
-        // The slice for a pattern runs up to the *next* pattern's start byte,
-        // so it includes a comment trailing this pattern's close paren --
-        // that comment must not be mistaken for the pattern's own capture.
-        let slice = "(call function: (identifier) @_func) @os_popen_usage\n\
-                      ; isn't @activity/@workflow decorated\n";
-        assert_eq!(primary_capture_in(slice).as_deref(), Some("os_popen_usage"));
-    }
-
-    #[test]
-    fn primary_capture_ignores_at_mentions_in_string_literals() {
-        // A regex predicate argument like "@validate\(" contains a
-        // @word-shaped substring that is not a capture reference either.
-        let slice = "((decorated_definition) @missing_route_validation\n\
-                      (#not-match? @missing_route_validation \"@validate\\\\(\"))";
-        assert_eq!(
-            primary_capture_in(slice).as_deref(),
-            Some("missing_route_validation")
-        );
     }
 }

@@ -17,9 +17,10 @@
   (#set! description "Use the logger instead of print()")
 ) @forbidden_print
 
-; TODO/FIXME without a ticket reference
+; TODO/FIXME without a ticket reference. Whole words only: "autodoc" is not
+; a TODO.
 ((comment) @todo
-  (#match? @todo "(?i)TODO|FIXME")
+  (#match? @todo "(?i)\\b(TODO|FIXME)\\b")
   (#not-match? @todo "#[0-9]+")
   (#set! severity "log")
   (#set! category "forbidden")
@@ -93,12 +94,15 @@
   (#set! description "Possible hardcoded credential")
 ) @hardcoded_credential
 
-; SQL query built by string concatenation (SQL injection risk)
+; SQL query built by string concatenation (SQL injection risk). The string
+; must read like a statement (two keywords, whole words): one keyword alone
+; also matches prose such as "Updated: " or "Please select ", and this rule
+; blocks commits.
 (assignment
   right: (binary_operator
     left: (string) @_sql_string
     operator: "+"
-    (#match? @_sql_string "(?i)SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER")
+    (#match? @_sql_string "(?is)\\b(SELECT\\b.+\\bFROM|INSERT\\s+INTO|UPDATE\\b.+\\bSET|DELETE\\s+FROM|(CREATE|DROP|ALTER)\\s+TABLE)\\b")
   )
   (#set! severity "error")
   (#set! category "security")

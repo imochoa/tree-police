@@ -15,7 +15,8 @@ formal/                Lean 4 project (core Lean only, no Mathlib)
 tests/props.rs         proptest properties (run by plain `cargo test`)
 tests/lean_oracle.rs   differential test: Rust vs the Lean model, same random inputs
 fuzz/                  cargo-fuzz targets (libFuzzer, coverage-guided)
-.github/workflows/verify.yml   all of the above on every PR; longer fuzzing nightly
+.github/workflows/verify.yml   proofs, differential test and fuzzing on every PR; longer fuzzing nightly
+.github/workflows/ci.yml       `cargo test`, tests/props.rs included, on every PR
 ```
 
 The three techniques answer different questions:

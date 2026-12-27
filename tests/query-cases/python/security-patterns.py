@@ -14,6 +14,10 @@ password = get_secret("password")                  # not a literal string
 query = "SELECT * FROM users WHERE id=" + user_id
 # <- @sql_concat
 query = f"SELECT * FROM users WHERE id={user_id}"  # f-string, not concatenation
+label = "Updated: " + timestamp                    # prose, not SQL
+message = "Please select " + name                  # prose, not SQL
+query = "delete from sessions where user=" + user_id
+# <- @sql_concat
 
 pickle.loads(data)
 # <- @pickle_loads_usage

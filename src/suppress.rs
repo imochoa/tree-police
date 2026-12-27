@@ -85,7 +85,7 @@ impl Suppressions {
             return;
         };
         let line = node.start_position().row + 1;
-        let warn = |msg: String| tracing::warn!("{}:{line}: {msg}", path.display());
+        let warn = |msg: String| eprintln!("warning: {}:{line}: {msg}", path.display());
 
         let raw = match parse_directive(text) {
             None => return,
@@ -104,7 +104,14 @@ impl Suppressions {
         };
         let scope = match raw.kind {
             Kind::Ignore => Scope::Line(node.start_position().row),
-            Kind::IgnoreNextLine => Scope::Line(node.end_position().row + 1),
+            // Some grammars put the line break inside the comment node, which
+            // then ends at column 0 of the very line to ignore.
+            Kind::IgnoreNextLine => match node.end_position() {
+                end if end.column == 0 && end.row > node.start_position().row => {
+                    Scope::Line(end.row)
+                }
+                end => Scope::Line(end.row + 1),
+            },
             Kind::IgnoreFile => Scope::File,
         };
         let selectors = raw.selectors.map(|items| {

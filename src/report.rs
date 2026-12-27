@@ -105,17 +105,12 @@ fn render_pretty(findings: &[Finding], stats: &ScanStats, w: &mut impl Write) ->
         let gutter = format!("{:>4} | ", finding.line);
         writeln!(w, "  {}{}", gutter.dimmed(), finding.snippet)?;
 
-        let indent = " ".repeat(gutter.len());
-        let pad = " ".repeat(finding.column.saturating_sub(1));
-        let width = caret_width(
-            finding.line,
-            finding.column,
-            finding.end_line,
-            finding.end_column,
-            &finding.snippet,
-        );
-        let caret = "^".repeat(width);
-        writeln!(w, "  {indent}{pad}{}", colorize(finding.severity, &caret))?;
+        let (start, end) = (finding.column, finding.end_column);
+        let same_line = finding.end_line == finding.line;
+        if let Some((pad, caret)) = underline(&finding.snippet, start, same_line.then_some(end)) {
+            let indent = " ".repeat(gutter.len());
+            writeln!(w, "  {indent}{pad}{}", colorize(finding.severity, &caret))?;
+        }
     }
 
     render_summary(findings, stats, w)
@@ -207,7 +202,11 @@ fn render_summary(findings: &[Finding], stats: &ScanStats, w: &mut impl Write) -
         errors.to_string().red().bold(),
         warnings.to_string().yellow().bold(),
         logs.to_string().cyan().bold(),
-        stats.files_with_findings,
+        findings
+            .iter()
+            .map(|f| &f.file)
+            .collect::<HashSet<_>>()
+            .len(),
         stats.files_scanned,
         suppressed.dimmed(),
     )?;
@@ -276,10 +275,13 @@ fn render_matches_pretty(matches: &[Match], stats: &ScanStats, w: &mut impl Writ
         let gutter = format!("{:>4} | ", m.line);
         writeln!(w, "  {}{}", gutter.dimmed(), m.snippet)?;
 
-        let indent = " ".repeat(gutter.len());
-        let pad = " ".repeat(m.column.saturating_sub(1));
-        let width = caret_width(m.line, m.column, m.end_line, m.end_column, &m.snippet);
-        writeln!(w, "  {indent}{pad}{}", "^".repeat(width).cyan())?;
+        let same_line = m.end_line == m.line;
+        if let Some((pad, caret)) =
+            underline(&m.snippet, m.column, same_line.then_some(m.end_column))
+        {
+            let indent = " ".repeat(gutter.len());
+            writeln!(w, "  {indent}{pad}{}", caret.cyan())?;
+        }
     }
 
     writeln!(w)?;
@@ -295,7 +297,11 @@ fn render_matches_pretty(matches: &[Match], stats: &ScanStats, w: &mut impl Writ
             "{} {} match(es) in {} file(s) (scanned {}).",
             "Summary:".bold(),
             matches.len().to_string().bold(),
-            stats.files_with_findings,
+            matches
+                .iter()
+                .map(|m| &m.file)
+                .collect::<HashSet<_>>()
+                .len(),
             stats.files_scanned,
         )?;
     }
@@ -547,7 +553,7 @@ fn render_history_summary<T: Reportable>(
         files.len(),
         at_head.to_string().bold(),
         hits.len(),
-        stats.files_with_findings,
+        hits.iter().map(|hit| hit.blob).collect::<HashSet<_>>().len(),
     )?;
     Ok(())
 }
@@ -589,8 +595,7 @@ pub struct RuleInfo {
     pub category: Option<String>,
 }
 
-/// Flatten the embedded ruleset into a list, skipping anonymous (helper-only)
-/// patterns that have no reportable capture. A rule written as several
+/// Flatten the embedded ruleset into a list. A rule written as several
 /// patterns (alternative shapes sharing one capture name) is listed once,
 /// with the first pattern's metadata.
 fn rule_catalog(ruleset: &Ruleset) -> Vec<RuleInfo> {
@@ -599,16 +604,13 @@ fn rule_catalog(ruleset: &Ruleset) -> Vec<RuleInfo> {
         let mut seen = HashSet::new();
         for query in &lang.queries {
             for pattern in query.patterns() {
-                let Some(rule_id) = pattern.rule_id.clone() else {
-                    continue;
-                };
-                if pattern.replaced || !seen.insert(rule_id.clone()) {
+                if pattern.replaced || !seen.insert(&pattern.rule_id) {
                     continue;
                 }
                 rules.push(RuleInfo {
                     language: lang.spec.name,
                     query_file: query.source_path.clone(),
-                    rule_id,
+                    rule_id: pattern.rule_id.clone(),
                     severity: pattern.severity,
                     description: pattern.description.clone(),
                     category: pattern.category.clone(),
@@ -654,10 +656,8 @@ fn list_rules_pretty(ruleset: &Ruleset, w: &mut impl Write) -> Result<()> {
         let mut seen = HashSet::new();
         for query in &lang.queries {
             for pattern in query.patterns().iter().filter(|p| !p.replaced) {
-                if let Some(rule_id) = pattern.rule_id.as_deref() {
-                    if !seen.insert(rule_id) {
-                        continue;
-                    }
+                if !seen.insert(&pattern.rule_id) {
+                    continue;
                 }
                 let category = pattern.category.as_deref();
                 match groups.iter_mut().find(|(c, _)| *c == category) {
@@ -670,7 +670,6 @@ fn list_rules_pretty(ruleset: &Ruleset, w: &mut impl Write) -> Result<()> {
         for (category, patterns) in groups {
             writeln!(w, "  {}", category.unwrap_or("(uncategorized)").dimmed())?;
             for pattern in patterns {
-                let rule = pattern.rule_id.as_deref().unwrap_or("<anonymous>");
                 let description = pattern
                     .description
                     .as_deref()
@@ -680,7 +679,7 @@ fn list_rules_pretty(ruleset: &Ruleset, w: &mut impl Write) -> Result<()> {
                     w,
                     "    {badge}  {rule}{description}",
                     badge = severity_badge(pattern.severity),
-                    rule = rule.bold(),
+                    rule = pattern.rule_id.bold(),
                 )?;
             }
         }
@@ -689,22 +688,22 @@ fn list_rules_pretty(ruleset: &Ruleset, w: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn caret_width(
-    line: usize,
-    column: usize,
-    end_line: usize,
-    end_column: usize,
-    snippet: &str,
-) -> usize {
-    if end_line == line {
-        end_column.saturating_sub(column).max(1)
-    } else {
-        // Multi-line node: underline to the end of the first line.
-        snippet
-            .len()
-            .saturating_sub(column.saturating_sub(1))
-            .max(1)
-    }
+/// The padding and `^` carets that underline `snippet` from 1-based byte
+/// column `column` to `end_column` (`None`: to the end of the line, for a
+/// node that runs on to later lines). Counted in characters, not bytes, with
+/// tabs kept in the padding, so the carets sit under the match. `None` when
+/// the match starts past a cut snippet (see `scan::MAX_SNIPPET`).
+// shortcut: a double-width character (CJK, emoji) still counts as one column;
+// measure with the unicode-width crate if that misalignment starts to matter.
+fn underline(snippet: &str, column: usize, end_column: Option<usize>) -> Option<(String, String)> {
+    let start = column.checked_sub(1)?;
+    let end = end_column.map_or(snippet.len(), |end| (end - 1).min(snippet.len()));
+    let pad = snippet.get(..start)?.chars();
+    let pad = pad.map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+    let width = snippet
+        .get(start..end)
+        .map_or(1, |text| text.chars().count());
+    Some((pad, "^".repeat(width.max(1))))
 }
 
 fn severity_badge(severity: Severity) -> String {
@@ -796,6 +795,47 @@ mod tests {
         let mut stream = anstream::StripStream::new(&mut out);
         stream.write_all(buf).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn underline_counts_characters_and_keeps_tabs() {
+        let carets = |snippet, column, end| underline(snippet, column, end).unwrap();
+        assert_eq!(
+            carets("print(1)", 1, Some(6)),
+            (String::new(), "^^^^^".into())
+        );
+        // A tab stays a tab; `é` (2 bytes) is one column, before and inside.
+        assert_eq!(
+            carets("\té = eval(é)", 7, Some(15)),
+            ("\t    ".into(), "^^^^^^^".into())
+        );
+        // A node that runs on to later lines is underlined to the line's end.
+        assert_eq!(carets("x = [", 5, None), ("    ".into(), "^".into()));
+        // A match that starts past a cut snippet gets no carets.
+        assert_eq!(underline("abc…", 900, Some(905)), None);
+    }
+
+    #[test]
+    fn summary_counts_the_files_of_the_findings_shown() {
+        let mut other = sample();
+        other.file = PathBuf::from("b.py");
+        let mut buf = Vec::new();
+        let stats = ScanStats {
+            files_scanned: 9,
+            ..ScanStats::default()
+        };
+        render(
+            Format::Compact,
+            &[sample(), sample(), other],
+            &stats,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(
+            strip(&buf).contains("across 2 file(s) (scanned 9)"),
+            "{}",
+            strip(&buf)
+        );
     }
 
     #[test]

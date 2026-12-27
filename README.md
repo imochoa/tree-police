@@ -227,10 +227,12 @@ tree-police .                       # known findings hidden ("N baselined")
 tree-police --no-baseline .         # everything, e.g. for a cleanup pass
 ```
 
-A finding is matched by file, rule and the text of its source line (trimmed),
-not by line number, so editing code above it doesn't resurface it; a second
-copy of the same line does show up. `--update-baseline` on a subset of files
-(say, the ones pre-commit passes) replaces only those files' entries. Use
+A finding is matched by file, rule and the text of its source line (trimmed,
+first 200 bytes), not by line number, so editing code above it doesn't
+resurface it; a second copy of the same line does show up. `--update-baseline`
+on a subset of files (say, the ones pre-commit passes) replaces only those
+files' entries. It always records every rule, so it can't be combined with
+`--rule`, `--category` or `--min-severity`. Use
 `--baseline FILE` for another location; its paths are then relative to that
 file's directory.
 
@@ -349,7 +351,8 @@ error), `--rules-dir <dir>`
 (default `.tree-police`), `--fail-on none|log|warning|error` (exit-code
 threshold, default `warning`), `--show-tree <file>` (print an indented AST
 instead of scanning — see [`docs/writing-queries.md`](docs/writing-queries.md)),
-`--no-ignore`, `--hidden`, `-j/--threads`, `-v/-vv`. Exit codes: `0` = no
+`--no-ignore`, `--hidden`, `-j/--threads`, `-v` (also say which built-in
+rules a repo-local rule replaces). Exit codes: `0` = no
 findings at/above `--fail-on`, `1` = findings at/above the threshold, `2` =
 error, including a path argument that doesn't exist or a file or directory
 that can't be read (the other files are still scanned and reported first).
@@ -365,16 +368,15 @@ a mixed-language directory:
 ```console
 $ tree-police --query '(call_expression function: (identifier) @fn)' src/main.rs
 src/main.rs
-  117:23  @fn
-   117 |     if let Err(err) = init_tracing(args.verbose) {
-                               ^^^^^^^^^^^^
-
-  121:11  @fn
-   121 |     match run(args) {
-               ^^^
+  231:11  @fn
+   231 |     match run(Args::parse()) {
+                   ^^^
+  234:21  @fn
+   234 |         Err(err) if is_broken_pipe(&err) => std::process::exit(0),
+                             ^^^^^^^^^^^^^^
 [... more matches ...]
 
-Summary: 16 match(es) in 1 file(s) (scanned 1).
+Summary: 48 match(es) in 1 file(s) (scanned 1).
 ```
 
 Unlike ruleset scanning, this reports **every** non-`_` capture per match
