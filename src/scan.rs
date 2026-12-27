@@ -2,6 +2,7 @@
 //! query for its language, and collect [`Finding`]s. The per-file halves
 //! (`*_source`) also back the git-history scan in [`crate::history`].
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,7 +38,8 @@ pub struct Finding {
     pub end_column: usize,
     /// Query file the rule came from, e.g. `rules-py.scm`.
     pub query_file: String,
-    /// The source line containing the match (trailing whitespace trimmed).
+    /// The source line containing the match start (trailing whitespace
+    /// trimmed), cut after [`MAX_SNIPPET`] bytes.
     pub snippet: String,
 }
 
@@ -60,11 +62,15 @@ pub struct Match {
     pub snippet: String,
 }
 
+/// Longest snippet kept, in bytes; a longer line is cut there and ends in
+/// `…`. Without a cap every finding copied its whole line, so a minified
+/// one-line file cost (matches x line length) in memory and output.
+pub const MAX_SNIPPET: usize = 400;
+
 /// Aggregate counters for the summary line.
 #[derive(Debug, Default, Clone)]
 pub struct ScanStats {
     pub files_scanned: usize,
-    pub files_with_findings: usize,
     /// Findings dropped by `tree-police: ignore…` comments.
     pub suppressed: usize,
     /// Findings dropped because a baseline file already records them.
@@ -128,7 +134,6 @@ pub fn scan(
         .collect();
 
     let mut findings = Vec::new();
-    let mut files_with_findings = 0;
     let mut suppressed = 0;
     for (path, result) in files.iter().zip(per_file) {
         let (file_findings, file_suppressed) = match result {
@@ -139,9 +144,6 @@ pub fn scan(
             }
         };
         suppressed += file_suppressed;
-        if !file_findings.is_empty() {
-            files_with_findings += 1;
-        }
         findings.extend(file_findings);
     }
 
@@ -155,7 +157,6 @@ pub fn scan(
 
     let stats = ScanStats {
         files_scanned: files.len(),
-        files_with_findings,
         suppressed,
         baselined: 0,
         files,
@@ -211,7 +212,7 @@ fn walk_files(
         let entry = match result {
             Ok(entry) => entry,
             Err(err) if is_ignore_file_error(&err) => {
-                tracing::warn!("ignore file: {err}");
+                eprintln!("warning: ignore file: {err}");
                 continue;
             }
             Err(err) => {
@@ -220,12 +221,15 @@ fn walk_files(
             }
         };
         if let Some(err) = entry.error() {
-            tracing::warn!("ignore file: {err}");
+            eprintln!("warning: ignore file: {err}");
         }
         if entry.file_type().is_some_and(|t| t.is_file()) {
             files.push(entry.into_path());
         }
     }
+    // Overlapping arguments (`. src`) reach the same file more than once.
+    let mut seen = HashSet::new();
+    files.retain(|path| seen.insert(absolute_normalized(path).unwrap_or_else(|_| path.clone())));
     (files, errors)
 }
 
@@ -234,7 +238,7 @@ fn walk_files(
 fn walk_files_lenient(paths: &[PathBuf], opts: &ScanOptions) -> Vec<PathBuf> {
     let (files, errors) = walk_files(paths, opts, None);
     for err in errors {
-        tracing::warn!("walk error: {err}");
+        eprintln!("warning: walk error: {err}");
     }
     files
 }
@@ -307,14 +311,7 @@ pub fn run_query(
         })
         .collect();
 
-    let mut matches = Vec::new();
-    let mut files_with_findings = 0;
-    for file_matches in per_file {
-        if !file_matches.is_empty() {
-            files_with_findings += 1;
-        }
-        matches.extend(file_matches);
-    }
+    let mut matches: Vec<Match> = per_file.into_iter().flatten().collect();
 
     matches.sort_by(|a, b| {
         a.file
@@ -325,7 +322,6 @@ pub fn run_query(
 
     let stats = ScanStats {
         files_scanned: files.len(),
-        files_with_findings,
         ..ScanStats::default()
     };
     Ok((matches, stats))
@@ -335,7 +331,7 @@ fn query_file(parser: &mut Parser, path: &Path, spec: &LangSpec, query: &Query) 
     match fs::read(path) {
         Ok(source) => query_source(parser, path, spec, &source, query),
         Err(err) => {
-            tracing::warn!("skipping {}: {err}", path.display());
+            eprintln!("warning: skipping {}: {err}", path.display());
             Vec::new()
         }
     }
@@ -351,11 +347,11 @@ pub(crate) fn query_source(
     query: &Query,
 ) -> Vec<Match> {
     if parser.set_language(&spec.language()).is_err() {
-        tracing::error!("could not load grammar for {}", spec.name);
+        eprintln!("error: could not load grammar for {}", spec.name);
         return Vec::new();
     }
     let Some(tree) = parser.parse(source, None) else {
-        tracing::warn!("failed to parse {}", path.display());
+        eprintln!("warning: failed to parse {}", path.display());
         return Vec::new();
     };
 
@@ -380,7 +376,7 @@ pub(crate) fn query_source(
                 end_line: end.row + 1,
                 end_column: end.column + 1,
                 text: node.utf8_text(source).unwrap_or_default().to_string(),
-                snippet: line_text(source, node.start_byte()),
+                snippet: snippet(&source[node.start_byte() - start.column..]),
             });
         }
     }
@@ -405,13 +401,12 @@ pub fn grep(
         .map(|path| match fs::read(path) {
             Ok(source) => grep_source(path, &source, regex),
             Err(err) => {
-                tracing::warn!("skipping {}: {err}", path.display());
+                eprintln!("warning: skipping {}: {err}", path.display());
                 Vec::new()
             }
         })
         .collect();
 
-    let files_with_findings = per_file.iter().filter(|m| !m.is_empty()).count();
     let mut matches: Vec<Match> = per_file.into_iter().flatten().collect();
     matches.sort_by(|a, b| {
         a.file
@@ -422,7 +417,6 @@ pub fn grep(
 
     let stats = ScanStats {
         files_scanned: files.len(),
-        files_with_findings,
         ..ScanStats::default()
     };
     Ok((matches, stats))
@@ -450,7 +444,7 @@ pub(crate) fn grep_source(path: &Path, source: &[u8], regex: &Regex) -> Vec<Matc
                 end_line: row + 1,
                 end_column: m.end() + 1,
                 text: String::from_utf8_lossy(m.as_bytes()).into_owned(),
-                snippet: String::from_utf8_lossy(line).trim_end().to_string(),
+                snippet: snippet(line),
             });
         }
     }
@@ -493,11 +487,11 @@ pub(crate) fn scan_source(
     };
 
     if parser.set_language(&spec.language()).is_err() {
-        tracing::error!("could not load grammar for {}", spec.name);
+        eprintln!("error: could not load grammar for {}", spec.name);
         return (Vec::new(), 0);
     }
     let Some(tree) = parser.parse(source, None) else {
-        tracing::warn!("failed to parse {}", path.display());
+        eprintln!("warning: failed to parse {}", path.display());
         return (Vec::new(), 0);
     };
     let root = tree.root_node();
@@ -527,28 +521,61 @@ pub(crate) fn scan_source(
                 end_line: end.row + 1,
                 end_column: end.column + 1,
                 query_file: cq.source_path.clone(),
-                snippet: line_text(source, node.start_byte()),
+                snippet: snippet(&source[node.start_byte() - start.column..]),
             });
         }
     }
+    // A pattern matches once per way its inner nodes fit (a block with two
+    // `ingress` children matches twice), all captured on the same outer node:
+    // that is one finding.
+    let span = |f: &Finding| (f.line, f.column, f.end_line, f.end_column);
+    findings.sort_by(|a, b| {
+        span(a)
+            .cmp(&span(b))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    findings.dedup_by(|a, b| span(a) == span(b) && a.rule_id == b.rule_id);
 
     config.apply(path, &mut findings);
     let suppressed = Suppressions::collect(path, &tree, source, catalog).apply(&mut findings);
     (findings, suppressed)
 }
 
-/// Extract the source line containing `byte`, trailing whitespace trimmed.
-fn line_text(source: &[u8], byte: usize) -> String {
-    let byte = byte.min(source.len());
-    let start = source[..byte]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |p| p + 1);
-    let end = source[byte..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(source.len(), |p| byte + p);
-    String::from_utf8_lossy(&source[start..end])
+/// The snippet for the line that `line` starts with (it may run on past the
+/// line's end): trailing whitespace trimmed, cut to [`MAX_SNIPPET`] bytes.
+/// Looks at no more than that, however long the line is.
+fn snippet(line: &[u8]) -> String {
+    let window = &line[..line.len().min(MAX_SNIPPET + 1)];
+    let end = window.iter().position(|&b| b == b'\n');
+    if end.is_none() && window.len() > MAX_SNIPPET {
+        // Cut on a character boundary, not inside a multi-byte character.
+        let mut cut = MAX_SNIPPET;
+        while cut > 0 && window[cut] & 0xC0 == 0x80 {
+            cut -= 1;
+        }
+        return format!("{}…", String::from_utf8_lossy(&window[..cut]));
+    }
+    String::from_utf8_lossy(&window[..end.unwrap_or(window.len())])
         .trim_end()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_is_the_first_line_cut_at_the_cap() {
+        assert_eq!(snippet(b"  x = 1  \r\ny = 2\n"), "  x = 1");
+        assert_eq!(snippet(b"last line"), "last line");
+        let exact = "a".repeat(MAX_SNIPPET);
+        assert_eq!(snippet(format!("{exact}\nnext").as_bytes()), exact);
+        assert_eq!(snippet(exact.as_bytes()), exact);
+        // `é` is two bytes and straddles the cap: it is dropped whole.
+        let long = format!("{}é{}", "a".repeat(MAX_SNIPPET - 1), "b".repeat(1000));
+        assert_eq!(
+            snippet(long.as_bytes()),
+            format!("{}…", "a".repeat(MAX_SNIPPET - 1))
+        );
+    }
 }

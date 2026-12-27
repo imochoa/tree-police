@@ -20,6 +20,7 @@ logger.info("debug")
 # TODO: fix this
 # <- @todo
 # TODO #123: fix this
+# autodoc settings for sphinx
 
 subprocess.run(["ls"])
 # <- @subprocess_no_timeout

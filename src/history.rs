@@ -60,7 +60,7 @@ pub struct Blob {
     pub path: PathBuf,
     /// The same path relative to the cwd: the reported `file`.
     pub file: PathBuf,
-    /// Whether `HEAD`'s tree still contains this exact content.
+    /// Whether `HEAD`'s tree still has this exact content at this path.
     pub at_head: bool,
 }
 
@@ -269,7 +269,7 @@ impl History {
             let header = String::from_utf8_lossy(header);
             let parts: Vec<&str> = header.split(' ').collect();
             let [_, new_mode, _, new_id, _status] = parts[..] else {
-                tracing::warn!("unexpected `git log --raw` line: {header}");
+                eprintln!("warning: unexpected `git log --raw` line: {header}");
                 continue;
             };
             // Regular files only: deletions (mode 000000), symlinks (120000)
@@ -282,12 +282,13 @@ impl History {
             if let Some(commit) = pending.take() {
                 history.commits.push(commit);
             }
+            let at_head = head.contains(&[new_id.as_bytes(), b" ", path].concat());
             let path = toplevel.join(String::from_utf8_lossy(path).as_ref());
             history.blobs.push(Blob {
                 id: new_id.to_string(),
                 commit: history.commits.len() - 1,
                 file: path.strip_prefix(&cwd).unwrap_or(&path).to_path_buf(),
-                at_head: head.contains(new_id),
+                at_head,
                 path,
             });
         }
@@ -327,7 +328,6 @@ impl History {
         let mut hits = Vec::new();
         for (&(blob, _), (findings, suppressed)) in selected.iter().zip(per_blob) {
             stats.suppressed += suppressed;
-            stats.files_with_findings += usize::from(!findings.is_empty());
             hits.extend(findings.into_iter().map(|item| Hit { blob, item }));
         }
         Ok((hits, stats))
@@ -393,10 +393,9 @@ impl History {
         selected: &[(usize, X)],
         per_blob: Vec<Vec<Match>>,
     ) -> (Vec<Hit<Match>>, ScanStats) {
-        let mut stats = self.stats_for(selected);
+        let stats = self.stats_for(selected);
         let mut hits = Vec::new();
         for (&(blob, _), matches) in selected.iter().zip(per_blob) {
-            stats.files_with_findings += usize::from(!matches.is_empty());
             hits.extend(matches.into_iter().map(|item| Hit { blob, item }));
         }
         (hits, stats)
@@ -445,16 +444,15 @@ fn relabel<T: Reportable>(
     items
 }
 
-/// Ids of every blob in `HEAD`'s tree (empty in a repo with no commits).
-fn head_blobs() -> Result<HashSet<String>> {
-    let Ok(raw) = git_output(&["ls-tree", "-r", "-z", "--format=%(objectname)", "HEAD"]) else {
+/// Every file in `HEAD`'s tree as `<blob id> <path from the repo root>`
+/// (empty in a repo with no commits). The path is part of it: the same
+/// content under another name is not this file still being in `HEAD`.
+fn head_blobs() -> Result<HashSet<Vec<u8>>> {
+    let format = "--format=%(objectname) %(path)";
+    let Ok(raw) = git_output(&["ls-tree", "-r", "-z", "--full-tree", format, "HEAD"]) else {
         return Ok(HashSet::new());
     };
-    Ok(raw
-        .split(|&b| b == 0)
-        .filter(|id| !id.is_empty())
-        .map(|id| String::from_utf8_lossy(id).into_owned())
-        .collect())
+    Ok(raw.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
 }
 
 /// Stream `blobs`' contents through one `git cat-file --batch` and run `f`

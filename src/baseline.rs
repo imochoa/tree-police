@@ -2,7 +2,8 @@
 //!
 //! A baseline is JSON listing `(file, rule_id, snippet, count)` entries. A
 //! finding is "baselined" (dropped) if an entry with the same file, rule and
-//! trimmed source line still has count left; each finding consumes one. Line
+//! trimmed source line (its first [`KEY_BYTES`] bytes) still has count left;
+//! each finding consumes one. Line
 //! numbers are deliberately not part of the key, so editing code above a
 //! known finding doesn't resurface it, while a second copy of the same bad
 //! line does show up.
@@ -23,6 +24,21 @@ use crate::config::absolute_normalized;
 use crate::scan::Finding;
 
 const VERSION: u32 = 1;
+
+/// How much of a trimmed source line identifies a finding. Snippets are cut
+/// at `scan::MAX_SNIPPET` bytes before the indentation is trimmed off, so the
+/// key has to be shorter than that; it also keeps entries written before the
+/// cut (whole lines) matching.
+const KEY_BYTES: usize = 200;
+
+fn snippet_key(snippet: &str) -> String {
+    let snippet = snippet.trim();
+    let mut end = snippet.len().min(KEY_BYTES);
+    while !snippet.is_char_boundary(end) {
+        end -= 1;
+    }
+    snippet[..end].to_string()
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct File {
@@ -74,7 +90,9 @@ impl Baseline {
         }
         let mut counts = HashMap::new();
         for e in file.findings {
-            *counts.entry((e.file, e.rule_id, e.snippet)).or_insert(0) += e.count;
+            *counts
+                .entry((e.file, e.rule_id, snippet_key(&e.snippet)))
+                .or_insert(0) += e.count;
         }
         Ok(Baseline { path, root, counts })
     }
@@ -132,7 +150,12 @@ impl Baseline {
         }
         let mut text = serde_json::to_string_pretty(&file)?;
         text.push('\n');
-        fs::write(&self.path, text)
+        // Write a sibling file and rename it over the baseline: a run killed
+        // halfway must not leave a truncated baseline behind.
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(".tmp");
+        fs::write(&tmp, text)
+            .and_then(|()| fs::rename(&tmp, &self.path))
             .with_context(|| format!("could not write baseline {}", self.path.display()))?;
         Ok(total)
     }
@@ -141,7 +164,7 @@ impl Baseline {
         (
             self.rel(&f.file),
             f.rule_id.clone(),
-            f.snippet.trim().to_string(),
+            snippet_key(&f.snippet),
         )
     }
 
@@ -229,6 +252,28 @@ mod tests {
             .update(&[], &[])
             .unwrap();
         assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn long_lines_match_by_their_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let path = root.join("baseline.json");
+        let a = root.join("a.py");
+        fs::write(&a, "").unwrap();
+        let a = a.to_str().unwrap();
+
+        // An entry written when snippets were whole lines...
+        let line = format!("print({})", "é".repeat(1000));
+        Baseline::empty(path.clone(), root.clone())
+            .update(&[PathBuf::from(a)], &[finding(a, 1, &line)])
+            .unwrap();
+        assert!(!root.join("baseline.json.tmp").exists());
+        // ...still hides the finding now that its snippet is indented and cut.
+        let cut = format!("    print({}…", "é".repeat(150));
+        let mut now = vec![finding(a, 1, &cut), finding(a, 2, "print(2)")];
+        assert_eq!(Baseline::load(path, root).unwrap().apply(&mut now), 1);
+        assert_eq!(now[0].snippet, "print(2)");
     }
 
     #[test]

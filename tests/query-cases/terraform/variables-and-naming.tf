@@ -26,7 +26,13 @@ output "bucket_id" {
 }
 # <- @undescribed_terraform_output
 
-# Sensitive variables: only non-empty defaults are hardcoded secrets.
+# Sensitive variables: only non-empty string defaults are hardcoded secrets.
+
+variable "token_ttl_seconds" {
+  type        = number
+  description = "A setting with `token` in its name, not a secret"
+  default     = 3600
+}
 
 variable "db_password" {
   type        = string

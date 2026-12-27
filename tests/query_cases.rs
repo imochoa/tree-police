@@ -13,22 +13,19 @@
 //! file-level `assert_clean`/`assert_match` check.
 
 use std::fs;
+use std::path::PathBuf;
 
-use streaming_iterator::StreamingIterator;
 use tree_police::casetest::{self, Hit};
-use tree_police::registry;
+use tree_police::config::Config;
 use tree_police::rules;
-use tree_sitter::{Parser, QueryCursor};
+use tree_police::scan::{self, ScanOptions};
 
-/// Run `queries/<query_stem>-<code>.scm` (where `<code>` is `lang`'s
-/// registry code) against `tests/query-cases/<lang>/<fixture_stem>.<ext>` and
-/// check every assertion fires, and nothing else does. `query_stem` and
-/// `fixture_stem` are separate because a language's rules live in one file
-/// (`rules-<code>.scm`) while its fixtures stay split by topic for
-/// readability. The assertion syntax and checking live in
+/// Scan `tests/query-cases/<fixture>` with the embedded ruleset, through the
+/// same `scan::scan` the CLI uses, and check every assertion fires and
+/// nothing else does. The assertion syntax and checking live in
 /// `tree_police::casetest`, shared with `tree-police --test`.
-fn run_query_cases(lang: &str, query_stem: &str, fixture_stem: &str, ext: &str) {
-    let fixture_path = format!("tests/query-cases/{lang}/{fixture_stem}.{ext}");
+fn run_query_cases(fixture: &str) {
+    let fixture_path = format!("tests/query-cases/{fixture}");
     let source = fs::read_to_string(&fixture_path)
         .unwrap_or_else(|err| panic!("reading {fixture_path}: {err}"));
 
@@ -38,38 +35,29 @@ fn run_query_cases(lang: &str, query_stem: &str, fixture_stem: &str, ext: &str) 
         "{fixture_path} has no `# <- @name` assertions -- nothing to check"
     );
 
-    let spec = registry::by_name(lang).expect("language is registered");
     let ruleset = rules::load().expect("embedded queries should compile");
-    let lang_rules = ruleset
-        .language(lang)
-        .unwrap_or_else(|| panic!("no rules registered for language {lang}"));
-    let query_name = format!("{query_stem}-{}.scm", spec.code);
-    let cq = lang_rules
-        .queries
+    let opts = ScanOptions {
+        respect_gitignore: false,
+        hidden: false,
+        skip_dirs: Vec::new(),
+    };
+    let (findings, stats) = scan::scan(
+        &[PathBuf::from(&fixture_path)],
+        &ruleset,
+        &Config::default(),
+        &opts,
+    )
+    .expect("scan should run");
+    assert_eq!(stats.files_scanned, 1, "{fixture_path} was not scanned");
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    let hits: Vec<Hit> = findings
         .iter()
-        .find(|q| q.source_path == query_name)
-        .unwrap_or_else(|| panic!("no compiled query found for {query_name}"));
-    let mut parser = Parser::new();
-    parser
-        .set_language(&spec.language())
-        .expect("grammar should load");
-    let tree = parser
-        .parse(source.as_bytes(), None)
-        .expect("fixture should parse");
-
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&cq.query, tree.root_node(), source.as_bytes());
-    let mut hits = Vec::new();
-    while let Some(m) = matches.next() {
-        if let Some(capture) = m.captures.iter().find(|c| !cq.is_helper(c.index)) {
-            let node = capture.node;
-            hits.push(Hit {
-                rule_id: cq.capture_name(capture.index).to_string(),
-                start_row: node.start_position().row,
-                end_row: node.end_position().row,
-            });
-        }
-    }
+        .map(|f| Hit {
+            rule_id: f.rule_id.clone(),
+            start_row: f.line - 1,
+            end_row: f.end_line - 1,
+        })
+        .collect();
 
     let failures: Vec<String> = casetest::check(&assertions, &hits, |_| true)
         .into_iter()
@@ -80,20 +68,25 @@ fn run_query_cases(lang: &str, query_stem: &str, fixture_stem: &str, ext: &str) 
 
 #[test]
 fn python_forbidden_patterns() {
-    run_query_cases("python", "rules", "forbidden-patterns", "py");
+    run_query_cases("python/forbidden-patterns.py");
 }
 
 #[test]
 fn python_security_patterns() {
-    run_query_cases("python", "rules", "security-patterns", "py");
+    run_query_cases("python/security-patterns.py");
 }
 
 #[test]
 fn python_web_patterns() {
-    run_query_cases("python", "rules", "web-patterns", "py");
+    run_query_cases("python/web-patterns.py");
 }
 
 #[test]
 fn terraform_variables_and_naming() {
-    run_query_cases("terraform", "rules", "variables-and-naming", "tf");
+    run_query_cases("terraform/variables-and-naming.tf");
+}
+
+#[test]
+fn terraform_security() {
+    run_query_cases("terraform/security.tf");
 }

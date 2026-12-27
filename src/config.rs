@@ -327,9 +327,12 @@ pub struct ExcludeDirs {
 
 impl ExcludeDirs {
     /// Whether every file under directory `dir` is excluded. Probed with a
-    /// child and a grandchild whose names (NUL bytes) no real path can
-    /// contain, so a file glob like `*.py` or `src/?` never prunes a
-    /// directory, while `vendor/`, `archive/**`, `**/gen/**` do.
+    /// child and a grandchild whose names (a long run of NUL bytes) no real
+    /// path can contain, so a file glob like `*.py`, `src/?` or `src/???`
+    /// never prunes a directory, while `vendor/`, `archive/**`, `**/gen/**` do.
+    // shortcut: a probe can't tell "every name" from "every name but a few",
+    // so a negated class (`src/[!a]*`) prunes `src` whole; match such globs
+    // against the directory's real entries if anyone writes one.
     pub fn covers_dir(&self, dir: &Path) -> bool {
         let Some(rel) = absolute_normalized(dir)
             .ok()
@@ -337,8 +340,9 @@ impl ExcludeDirs {
         else {
             return false;
         };
-        let child = rel.join("\0\0\0");
-        self.set.is_match(&child) && self.set.is_match(child.join("\0\0\0"))
+        let probe = "\0".repeat(64);
+        let child = rel.join(&probe);
+        self.set.is_match(&child) && self.set.is_match(child.join(&probe))
     }
 }
 
@@ -503,8 +507,9 @@ mod tests {
 
     #[test]
     fn exclude_dirs_prunes_only_fully_excluded_directories() {
-        let c =
-            config(r#"exclude = ["vendor/", "archive/**", "**/gen/**", "**/*.gen.py", "src/?"]"#);
+        let c = config(
+            r#"exclude = ["vendor/", "archive/**", "**/gen/**", "**/*.gen.py", "src/?", "src/???"]"#,
+        );
         let dirs = c.exclude_dirs().unwrap();
         assert!(dirs.covers_dir(Path::new("/repo/vendor")));
         assert!(dirs.covers_dir(Path::new("/repo/vendor/lib")));

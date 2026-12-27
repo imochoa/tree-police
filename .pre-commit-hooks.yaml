@@ -27,3 +27,4 @@
   language: docker_image
   pass_filenames: true
   verbose: true
+  require_serial: true

@@ -88,7 +88,7 @@ no findings, `1` = findings detected (suitable for CI gates), `2` = internal err
 
 1. Add a pattern to `queries/<label>-<code>.scm` (`<code>` from
    `src/registry.rs`, e.g. `py`, `tf`); embedded on the next `cargo build`.
-2. Give each pattern exactly **one** non-`_` `@capture` — it is the rule ID in output (e.g. `@s3_bucket_missing_sf_prefix`). Prefix every predicate-only helper capture with `_` (e.g. `@_block_type`) so `tree-police` doesn't report it. Declare severity with `(#set! severity "error|warning|log")` (defaults to `warning`); optionally add `(#set! category "…")` (groups `--list-rules` output) and `(#set! description "…")` (shown per-finding and in `--list-rules`).
+2. Give each pattern exactly **one** non-`_` `@capture` (the load fails otherwise) — it is the rule ID in output (e.g. `@s3_bucket_missing_sf_prefix`). Prefix every predicate-only helper capture with `_` (e.g. `@_block_type`) so `tree-police` doesn't report it. Declare severity with `(#set! severity "error|warning|log")` (defaults to `warning`); optionally add `(#set! category "…")` (groups `--list-rules` output) and `(#set! description "…")` (shown per-finding and in `--list-rules`).
 3. Add fixtures under `tests/fixtures/<language>/`:
    - `*_violations.<ext>` — code that must trigger captures.
    - `clean.<ext>` — code that must produce zero captures.
@@ -128,7 +128,7 @@ The assertion parsing and checking live in `src/casetest.rs`, shared with
 `.tree-police/tests/` fixtures (any line-comment syntax, full ruleset, strays
 checked for repo-local rules only).
 
-It runs the **compiled `tree-police` matcher** directly (via
+It runs the **compiled `tree-police` scanner** in-process (`scan::scan` over
 `tree_police::rules::load()`), not a subprocess. It caught a real bug when
 this engine's rule files were consolidated to one per language: because
 every rule now applies to every fixture, a rule's negative example in one
@@ -177,7 +177,7 @@ comment that refers to it, which is one more reason to keep them stable.
 - **Non-core predicates don't just go unenforced — they zero out the whole match.** `#not-has-ancestor?` and similar are silently treated as unsatisfied by the embedded `tree_sitter::QueryCursor` matcher, dropping the match entirely rather than ignoring the predicate. Confirmed by testing (`tests/query_cases.rs`), not documented upstream. Avoid them.
 - **Rule IDs and `category` values are stable identifiers** — referenced by CI/config elsewhere, don't rename without a coordinated change.
 - **A query filename's code must match a registered `LangSpec::code`, or the binary fails to build the ruleset** — both for embedded queries and for `--rules-dir` repo-local ones. This is deliberate (fail fast on a typo) rather than silently dropping the file.
-- **`--list-rules`'s catalog-building text scan skips `;` comments and `"..."` string literals, nothing else.** `rules.rs::primary_capture_in` recovers a pattern's rule ID by scanning the raw source slice from one pattern's start byte to the *next* pattern's start byte for the last `@word`-shaped mention. Two confirmed bugs from this, both fixed with regression tests in `rules.rs`: a trailing comment reading "isn't @activity/@workflow decorated" got its `@workflow` mistaken for the *preceding* pattern's rule ID (misreported `os_popen_usage` as `workflow`); a `(#not-match? ... "@validate\\(")` regex argument got its `@validate` mistaken the same way (misreported `missing_route_validation` as `validate`). Both are skipped now — but nothing else is, so a future `@word`-shaped mention anywhere else non-obvious could reproduce this. If `--list-rules` ever shows a rule ID that doesn't match the capture you wrote, check here first.
+- **A pattern with no non-`_` capture, or with two, fails the load** (`rules::compile`, embedded and repo-local alike, with the pattern's line). The rule ID comes from tree-sitter's own per-pattern capture table (`Query::capture_quantifiers`), not from the query text, so `@word`-shaped mentions in comments or regex strings can't be mistaken for it.
 
 ## Conventions when editing queries
 
